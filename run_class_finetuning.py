@@ -539,6 +539,21 @@ def main(local_rank, nprocs, args, ds_init):
     start_time = time.time()
     best_metric = -1e8 if args.val_metric not in ['loss'] else 1e8
     best_epoch = None
+    # restore best metric from log.txt on resume, so checkpoint-best.pth is not overwritten by a worse epoch
+    log_path = os.path.join(args.output_dir, "log.txt")
+    if args.start_epoch > 0 and os.path.exists(log_path):
+        with open(log_path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    stats = json.loads(line)
+                except ValueError:
+                    continue
+                key = 'val_' + args.val_metric
+                if isinstance(stats, dict) and key in stats and stats.get('epoch', -1) < args.start_epoch and \
+                        ((args.val_metric not in ['loss'] and stats[key] > best_metric) or
+                         (args.val_metric in ['loss'] and stats[key] < best_metric)):
+                    best_metric, best_epoch = stats[key], stats['epoch']
+        print(f"Restored best '{args.val_metric}' from log.txt: {best_metric} (epoch={best_epoch})")
     for epoch in range(args.start_epoch, args.epochs):
         if args.distributed:
             data_loader_train.sampler.set_epoch(epoch)

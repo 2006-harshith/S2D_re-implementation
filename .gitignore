@@ -1,3 +1,6 @@
 saved/
 *.pyc
 
+data/
+venv/
+

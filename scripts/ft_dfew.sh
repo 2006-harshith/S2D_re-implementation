@@ -1,5 +1,3 @@
-# pip install tensorboardX scikit-learn  einops  timm==0.6.12 opencv-python pandas matplotlib -i https://pypi.tuna.tsinghua.edu.cn/simple
-
 server=164
 pretrain_dataset='affectnet7'
 pretrain_server=3090
@@ -11,12 +9,20 @@ sr=1
 model="affectnet_pretrain"
 model_dir="${model}_server${pretrain_server}"
 
+set -eo pipefail
+source "$(dirname "$0")/../venv/bin/activate"
+export PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:128
 
 lr=1e-5
 epochs=100
 
-BATCH_SIZE=8
-device=0,1 
+# per-GPU batch; effective batch = (#GPUs in device) * BATCH_SIZE * UPDATE_FREQ
+BATCH_SIZE=4
+UPDATE_FREQ=2
+device=0
+
+# clips come from the outside dataset via the symlink data/DFEW/Clip -> ~/datasets/DFEW/Clip
+DATA_PATH="data/DFEW/Clip/clip_224x224"
 
 splits=(1 2 3 4 5)
 for ckpt in "${ckpts[@]}";
@@ -26,19 +32,18 @@ do
     tag="${nf}#affectnet_pretrain"
 
     OUTPUT_DIR="./saved/model/finetuning/${finetune_dataset}/${pretrain_dataset}/${ckpt}/split0${split}_eval_lr_${lr}_epoch_${epochs}_${augment}Augment_size${input_size}_sr${sr}#tag${tag}"
-    if [ ! -d "$OUTPUT_DIR" ]; then
-    mkdir -p $OUTPUT_DIR
+    if [ -f "$OUTPUT_DIR/DONE" ]; then
+        echo "split ${split} already finished, skipping"
+        continue
     fi
-    cp "$(basename "$0")" $OUTPUT_DIR/
-    # path to split files (train.csv/val.csv/test.csv)
-    DATA_PATH="data/DFEW/Clip/clip_224x224_16f" 
+    mkdir -p "$OUTPUT_DIR"
+    cp "$(realpath -- "$0")" "$OUTPUT_DIR/"
     TRAIN_LABEL="data/DFEW/EmoLabel_DataSplit/train(single-labeled)/train_set_${split}.csv"
     TEST_LABEL="data/DFEW/EmoLabel_DataSplit/test(single-labeled)/test_set_${split}.csv"
-    
+
     MODEL_PATH="${ckpt}"
-    echo $OUTPUT_DIR $MODEL_PATH
-    # batch_size can be adjusted according to number of GPUs
-    CUDA_VISIBLE_DEVICES=$device python  \
+    echo "===== $(date) | split ${split} | data ${DATA_PATH} | batch ${BATCH_SIZE}x${UPDATE_FREQ} | gpu ${device} =====" | tee -a "${OUTPUT_DIR}/nohup.out"
+    CUDA_VISIBLE_DEVICES=$device python -u \
         run_class_finetuning.py \
         --model s2d_base_patch16_224 \
         --data_set DFEW \
@@ -50,6 +55,7 @@ do
         --log_dir ${OUTPUT_DIR} \
         --output_dir ${OUTPUT_DIR} \
         --batch_size ${BATCH_SIZE} \
+        --update_freq ${UPDATE_FREQ} \
         --num_sample 1 \
         --input_size ${input_size} \
         --short_side_size ${input_size} \
@@ -68,7 +74,8 @@ do
         --K 2 \
         --qs 16 \
         --sdl_update_freq 40 \
-        >>${OUTPUT_DIR}/nohup.out 2>&1
+        2>&1 | tee -a "${OUTPUT_DIR}/nohup.out"
+    touch "$OUTPUT_DIR/DONE"
 done
 done
 echo 'done!'

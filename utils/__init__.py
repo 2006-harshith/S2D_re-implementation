@@ -466,7 +466,7 @@ def auto_load_model(args, model, model_without_ddp, optimizer, loss_scaler, mode
         #             latest_ckpt = max(int(t), latest_ckpt)
         #     if latest_ckpt >= 0:
         #         args.resume = os.path.join(output_dir, 'checkpoint-%d.pth' % latest_ckpt)
-        if os.path.exists(os.path.join(output_dir, 'checkpoint.pth')):
+        if (not args.resume) and os.path.exists(os.path.join(output_dir, 'checkpoint.pth')):
             args.resume = os.path.join(output_dir, 'checkpoint.pth')
         print("Auto resume checkpoint: %s" % args.resume)
 
@@ -478,7 +478,7 @@ def auto_load_model(args, model, model_without_ddp, optimizer, loss_scaler, mode
                 checkpoint = torch.load(args.resume, map_location='cpu')
             model_without_ddp.load_state_dict(checkpoint['model'])
             print("Resume checkpoint %s" % args.resume)
-            if 'optimizer' in checkpoint and 'epoch' in checkpoint:
+            if 'optimizer' in checkpoint and checkpoint['optimizer'] is not None and 'epoch' in checkpoint:
                 optimizer.load_state_dict(checkpoint['optimizer'])
                 # me: handling to eval best checkpoint
                 if checkpoint['epoch'] != 'best':

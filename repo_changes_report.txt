@@ -1,0 +1,4350 @@
+==========================================
+ LOCAL CHANGES MADE SINCE CLONE
+==========================================
+Mon Oct 19 21:01:52 IST 2026
+
+=== 1. MODIFIED FILES SUMMARY ===
+ M engine_for_finetuning.py
+ M run.sh
+ M run_class_finetuning.py
+ M scripts/ft_dfew.sh
+ M utils/__init__.py
+?? ckpts/
+?? data/DFEW/Clip
+?? data/DFEW/EmoLabel_DataSplit/Database
+?? data/DFEW/video_clips/
+?? evaluate.py
+?? repo_changes_report.txt
+?? scripts/check_dfew.py
+?? scripts/eval_dfew.sh
+?? scripts/progress.py
+?? scripts/summary.py
+?? venv/
+
+
+=== 2. CODE DIFF (MODIFIED LINES) ===
+diff --git a/engine_for_finetuning.py b/engine_for_finetuning.py
+index 8ceadb9..68d26bf 100755
+--- a/engine_for_finetuning.py
++++ b/engine_for_finetuning.py
+@@ -1,410 +1,409 @@
+-import os
+-import numpy as np
+-import math
+-import sys
+-from typing import Iterable, Optional
+-import torch
+-from utils.mixup import Mixup
+-from timm.utils import accuracy, ModelEma
+-import utils
+-from scipy.special import softmax
+-import pickle
+-
+-def train_class_batch(model, samples, a, target, criterion):
+-    outputs, feat = model(samples, a)
+-    loss = criterion(outputs, target)
+-    return loss, outputs, feat
+-
+-@torch.no_grad()
+-def update_class_quene(sdl, outputs, feat, target):
+-    sdl.update(feat, outputs, target)
+-
+-def get_loss_scale_for_deepspeed(model):
+-    optimizer = model.optimizer
+-    return optimizer.loss_scale if hasattr(optimizer, "loss_scale") else optimizer.cur_scale
+-
+-
+-def train_one_epoch(model: torch.nn.Module, model2, sdl,
+-                    criterion: torch.nn.Module,
+-                    data_loader: Iterable, optimizer: torch.optim.Optimizer,
+-                    device: torch.device, epoch: int, loss_scaler, max_norm: float = 0,
+-                    model_ema: Optional[ModelEma] = None, mixup_fn: Optional[Mixup] = None, log_writer=None,
+-                    start_steps=None, lr_schedule_values=None, wd_schedule_values=None,
+-                    num_training_steps_per_epoch=None, update_freq=None, sdl_update_freq=None):
+-    model.train(True)
+-    
+-    sdl_loss_fn = criterion['sdl_loss_fn']
+-    criterion = criterion['criterion']
+-    
+-    sdl_loss_fn.update_weight(epoch) if sdl_loss_fn else None
+-    
+-    metric_logger = utils.MetricLogger(delimiter="  ")
+-    metric_logger.add_meter('lr', utils.SmoothedValue(window_size=1, fmt='{value:.6f}'))
+-    metric_logger.add_meter('min_lr', utils.SmoothedValue(window_size=1, fmt='{value:.6f}'))
+-    header = 'Epoch: [{}]'.format(epoch)
+-    print_freq = 10
+-    
+-    if loss_scaler is None:
+-        model.zero_grad()
+-        model.micro_steps = 0
+-    else:
+-        optimizer.zero_grad()
+-
+-    for data_iter_step, batch in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
+-        samples, targets = batch[0], batch[1]
+-        step = data_iter_step // update_freq
+-        if step >= num_training_steps_per_epoch:
+-            continue
+-        it = start_steps + step  # global training iteration
+-        # Update LR & WD for the first acc
+-        if lr_schedule_values is not None or wd_schedule_values is not None and data_iter_step % update_freq == 0:
+-            for i, param_group in enumerate(optimizer.param_groups):
+-                if lr_schedule_values is not None:
+-                    param_group["lr"] = lr_schedule_values[it] * param_group["lr_scale"]
+-                if wd_schedule_values is not None and param_group["weight_decay"] > 0:
+-                    param_group["weight_decay"] = wd_schedule_values[it]
+-
+-        ori_samples = samples.to(device, non_blocking=True)
+-        ori_targets = targets.to(device, non_blocking=True)
+-
+-
+-        if mixup_fn is not None:
+-            samples, targets = mixup_fn(ori_samples, ori_targets)
+-        else:
+-            samples = samples.to(device, non_blocking=True)
+-            targets = targets.to(device, non_blocking=True)
+-        if loss_scaler is None:
+-            samples = samples.half()
+-            loss, output = train_class_batch(
+-                model, samples, targets, criterion)
+-        else:
+-            with torch.cuda.amp.autocast():
+-                a = model2(samples)
+-                loss, output, feat = train_class_batch(
+-                    model, samples, a, targets, criterion)
+-        loss_value = loss.item()
+-        
+-        sdl_loss_vaule=-1.0
+-        if sdl_loss_fn and epoch > 20:
+-            soft_targets = sdl(feat, output, targets) # 计算 soft_targets
+-            sdl_loss = sdl_loss_fn(output, soft_targets)
+-            sdl_loss_vaule = sdl_loss.item()
+-            loss += sdl_loss
+-            
+-        if not math.isfinite(loss_value):
+-            print("Loss is {}, stopping training".format(loss_value))
+-            sys.exit(1)
+-
+-        if loss_scaler is None:
+-            loss /= update_freq
+-            model.backward(loss)
+-            model.step()
+-
+-            if (data_iter_step + 1) % update_freq == 0:
+-                # model.zero_grad()
+-                # Deepspeed will call step() & model.zero_grad() automatic
+-                if model_ema is not None:
+-                    model_ema.update(model)
+-            grad_norm = None
+-            loss_scale_value = get_loss_scale_for_deepspeed(model)
+-        else:
+-            # this attribute is added by timm on one optimizer (adahessian)
+-            is_second_order = hasattr(optimizer, 'is_second_order') and optimizer.is_second_order
+-            loss /= update_freq
+-            grad_norm = loss_scaler(loss, optimizer, clip_grad=max_norm,
+-                                    parameters=model.parameters(), create_graph=is_second_order,
+-                                    update_grad=(data_iter_step + 1) % update_freq == 0)
+-            if (data_iter_step + 1) % update_freq == 0:
+-                optimizer.zero_grad()
+-                if model_ema is not None:
+-                    model_ema.update(model)
+-            loss_scale_value = loss_scaler.state_dict()["scale"]
+-
+-        torch.cuda.synchronize()
+-
+-        if mixup_fn is None:
+-            class_acc = (output.max(-1)[-1] == targets).float().mean()
+-        else:
+-            class_acc = None
+-        metric_logger.update(loss=loss_value)
+-        metric_logger.update(sdl_loss=sdl_loss_vaule)
+-        metric_logger.update(class_acc=class_acc)
+-        metric_logger.update(loss_scale=loss_scale_value)
+-        
+-        min_lr = 10.
+-        max_lr = 0.
+-        for group in optimizer.param_groups:
+-            min_lr = min(min_lr, group["lr"])
+-            max_lr = max(max_lr, group["lr"])
+-
+-        metric_logger.update(lr=max_lr)
+-        metric_logger.update(min_lr=min_lr)
+-        weight_decay_value = None
+-        for group in optimizer.param_groups:
+-            if group["weight_decay"] > 0:
+-                weight_decay_value = group["weight_decay"]
+-        metric_logger.update(weight_decay=weight_decay_value)
+-        metric_logger.update(grad_norm=grad_norm)
+-
+-        if sdl_loss_fn and epoch%sdl_update_freq==0 and epoch >20:
+-            with torch.cuda.amp.autocast():
+-                with torch.no_grad():
+-                    a = model2(ori_samples)
+-                    outputs, feat = model(ori_samples, a)
+-                    update_class_quene(sdl,outputs,feat,ori_targets)
+-
+-                
+-        if log_writer is not None:
+-            log_writer.update(loss=loss_value, head="loss")
+-            log_writer.update(loss=sdl_loss_vaule, head="sdl_loss")
+-            log_writer.update(class_acc=class_acc, head="loss")
+-            log_writer.update(loss_scale=loss_scale_value, head="opt")
+-            log_writer.update(lr=max_lr, head="opt")
+-            log_writer.update(min_lr=min_lr, head="opt")
+-            log_writer.update(weight_decay=weight_decay_value, head="opt")
+-            log_writer.update(grad_norm=grad_norm, head="opt")
+-
+-            log_writer.set_step()
+-
+-    # gather the stats from all processes
+-    metric_logger.synchronize_between_processes()
+-    print("Averaged stats:", metric_logger)
+-    return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
+-
+-
+-@torch.no_grad()
+-def validation_one_epoch(data_loader, model, model2, device):
+-    criterion = torch.nn.CrossEntropyLoss()
+-
+-    metric_logger = utils.MetricLogger(delimiter="  ")
+-    header = 'Val:'
+-
+-    # switch to evaluation mode
+-    model.eval()
+-
+-    outputs, targets = [], []
+-
+-    for batch in metric_logger.log_every(data_loader, 10, header):
+-        videos = batch[0]
+-        target = batch[1]
+-        videos = videos.to(device, non_blocking=True)
+-        target = target.to(device, non_blocking=True)
+-
+-        # compute output
+-        with torch.cuda.amp.autocast():
+-            a = model2(videos)
+-            output, _ = model(videos, a)
+-            loss = criterion(output, target)
+-
+-        acc1, acc5 = accuracy(output, target, topk=(1, 5))
+-        output, target = output.cpu().detach().numpy(), target.cpu().detach().numpy()
+-        outputs.append(output)
+-        targets.append(target)
+-
+-        batch_size = videos.shape[0]
+-        metric_logger.update(loss=loss.item())
+-        metric_logger.meters['acc1'].update(acc1.item(), n=batch_size)
+-        metric_logger.meters['acc5'].update(acc5.item(), n=batch_size)
+-    # me: cal total metrics across the val set
+-    preds, labels = np.concatenate(outputs), np.concatenate(targets)
+-    preds = np.argmax(preds, axis=1)
+-    from sklearn.metrics import confusion_matrix, f1_score
+-    conf_mat = confusion_matrix(y_pred=preds, y_true=labels)
+-    class_acc = conf_mat.diagonal() / conf_mat.sum(axis=1)
+-    uar = np.mean(class_acc)
+-    war = conf_mat.trace() / conf_mat.sum()
+-    weighted_f1 = f1_score(y_pred=preds, y_true=labels, average='weighted')
+-    micro_f1 = f1_score(y_pred=preds, y_true=labels, average='micro')
+-    macro_f1 = f1_score(y_pred=preds, y_true=labels, average='macro')
+-    metric_logger.meters['uar'].update(uar, n=len(preds))
+-    metric_logger.meters['war'].update(war, n=len(preds))
+-    metric_logger.meters['weighted_f1'].update(weighted_f1, n=len(preds))
+-    metric_logger.meters['micro_f1'].update(micro_f1, n=len(preds))
+-    metric_logger.meters['macro_f1'].update(macro_f1, n=len(preds))
+-
+-    # gather the stats from all processes
+-    metric_logger.synchronize_between_processes()
+-    print('Class Acc:', class_acc)
+-    print('* Acc@1 {top1.global_avg:.3f} Acc@5 {top5.global_avg:.3f} loss {losses.global_avg:.3f}'
+-          .format(top1=metric_logger.acc1, top5=metric_logger.acc5, losses=metric_logger.loss))
+-
+-    print('* WAR {war.global_avg:.4f} UAR {uar.global_avg:.4f} weighted_f1 {weighted_f1.global_avg:.4f} micro_f1 {micro_f1.global_avg:.4f} macro_f1 {macro_f1.global_avg:.4f}'
+-          .format(war=metric_logger.war, uar=metric_logger.uar, weighted_f1=metric_logger.weighted_f1, micro_f1=metric_logger.micro_f1, macro_f1=metric_logger.macro_f1))
+-
+-    return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
+-
+-
+-@torch.no_grad()
+-def final_test(data_loader, model, model2, device, file, save_feature=False):
+-    criterion = torch.nn.CrossEntropyLoss()
+-
+-    metric_logger = utils.MetricLogger(delimiter="  ")
+-    header = 'Test:'
+-
+-    # switch to evaluation mode
+-    model.eval()
+-    final_result = []
+-
+-    # me: for saving feature in the last layer
+-    saved_features = {}
+-
+-    for batch in metric_logger.log_every(data_loader, 10, header):
+-        videos = batch[0]
+-        target = batch[1]
+-        ids = batch[2]
+-        chunk_nb = batch[3]
+-        split_nb = batch[4]
+-        videos = videos.to(device, non_blocking=True)
+-        target = target.to(device, non_blocking=True)
+-
+-        # compute output
+-        with torch.cuda.amp.autocast():
+-            # me: for saving feature in the last layer
+-            # if save_feature:
+-            #     output, saved_feature = model(videos, save_feature=save_feature)
+-            # else:
+-            a = model2(videos)
+-            output, saved_feature = model(videos, a)
+-            loss = criterion(output, target)
+-
+-        for i in range(output.size(0)):
+-            string = "{} {} {} {} {}\n".format(ids[i], \
+-                                                str(output.data[i].cpu().numpy().tolist()), \
+-                                                str(int(target[i].cpu().numpy())), \
+-                                                str(int(chunk_nb[i].cpu().numpy())), \
+-                                                str(int(split_nb[i].cpu().numpy())))
+-            final_result.append(string)
+-
+-            # me: for saving feature in the last layer
+-            if save_feature:
+-                if ids[i] not in saved_features:
+-                    saved_features[ids[i]] = {'chunk_id': [], 'split_id': [],
+-                                              'label': int(target[i].cpu().numpy()),
+-                                              'feature': [], 'logit': []}
+-                saved_features[ids[i]]['chunk_id'].append(int(chunk_nb[i].cpu().numpy()))
+-                saved_features[ids[i]]['split_id'].append(int(split_nb[i].cpu().numpy()))
+-                saved_features[ids[i]]['feature'].append(saved_feature.data[i].cpu().numpy().tolist())
+-                saved_features[ids[i]]['logit'].append(output.data[i].cpu().numpy().tolist())
+-
+-        acc1, acc5 = accuracy(output, target, topk=(1, 5))
+-
+-        batch_size = videos.shape[0]
+-        metric_logger.update(loss=loss.item())
+-        metric_logger.meters['acc1'].update(acc1.item(), n=batch_size)
+-        metric_logger.meters['acc5'].update(acc5.item(), n=batch_size)
+-
+-    if not os.path.exists(file):
+-        os.mknod(file)
+-    with open(file, 'w') as f:
+-        f.write("{}, {}\n".format(acc1, acc5))
+-        for line in final_result:
+-            f.write(line)
+-
+-    # me: for saving feature in the last layer
+-    if save_feature:
+-        feature_file = file.replace(file[-4:], '_feature.pkl')
+-        pickle.dump(saved_features, open(feature_file, 'wb'))
+-
+-    # gather the stats from all processes
+-    metric_logger.synchronize_between_processes()
+-    print('* Acc@1 {top1.global_avg:.3f} Acc@5 {top5.global_avg:.3f} loss {losses.global_avg:.3f}'
+-          .format(top1=metric_logger.acc1, top5=metric_logger.acc5, losses=metric_logger.loss))
+-
+-    return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
+-
+-
+-def merge(eval_path, num_tasks, args, best=False):
+-    dict_feats = {}
+-    dict_label = {}
+-    dict_pos = {}
+-    print("Reading individual output files")
+-
+-    # me: for saving feature in the last layer
+-    overall_saved_features = {}
+-
+-    for x in range(num_tasks):
+-        file = os.path.join(eval_path, str(x) + '.txt') if not best else os.path.join(eval_path, str(x) + '_best.txt')
+-        lines = open(file, 'r').readlines()[1:]
+-        for line in lines:
+-            line = line.strip()
+-            name = line.split('[')[0]
+-            label = line.split(']')[1].split(' ')[1]
+-            chunk_nb = line.split(']')[1].split(' ')[2]
+-            split_nb = line.split(']')[1].split(' ')[3]
+-            data = np.fromstring(line.split('[')[1].split(']')[0], dtype=float, sep=',')
+-            data = softmax(data)
+-            if not name in dict_feats:
+-                dict_feats[name] = []
+-                dict_label[name] = 0
+-                dict_pos[name] = []
+-            if chunk_nb + split_nb in dict_pos[name]:
+-                continue
+-            dict_feats[name].append(data)
+-            dict_pos[name].append(chunk_nb + split_nb)
+-            dict_label[name] = label
+-
+-        # me: for saving feature in the last layer
+-        if args.save_feature:
+-            feature_file = file.replace(file[-4:], '_feature.pkl')
+-            saved_features = pickle.load(open(feature_file, 'rb'))
+-            for sample_id in saved_features.keys():
+-                if sample_id not in overall_saved_features:
+-                    overall_saved_features[sample_id] = {
+-                        'chunk_split_id': [], # the only identifier for each view
+-                        'label': saved_features[sample_id]['label'],
+-                        'feature': [], 'prob': []}
+-                chunk_ids = saved_features[sample_id]['chunk_id']
+-                split_ids = saved_features[sample_id]['split_id']
+-                for idx, (chunk_id, split_id) in enumerate(zip(chunk_ids, split_ids)):
+-                    chunk_split_id = f"{chunk_id}_{split_id}"
+-                    # avoid repetition
+-                    if chunk_split_id not in overall_saved_features[sample_id]['chunk_split_id']:
+-                        overall_saved_features[sample_id]['chunk_split_id'].append(chunk_split_id)
+-                        overall_saved_features[sample_id]['feature'].append(saved_features[sample_id]['feature'][idx])
+-                        # NOTE: do softmax, logit -> prob
+-                        overall_saved_features[sample_id]['prob'].append(softmax(saved_features[sample_id]['logit'][idx]))
+-
+-
+-    print("Computing final results")
+-
+-    input_lst = []
+-    print(len(dict_feats))
+-    # me: more metrics and save preds
+-    pred_dict = {'id': [], 'label': [], 'pred': []}
+-    for i, item in enumerate(dict_feats):
+-        input_lst.append([i, item, dict_feats[item], dict_label[item]])
+-        pred = int(np.argmax(np.mean(dict_feats[item], axis=0)))
+-        label = int(dict_label[item])
+-        pred_dict['pred'].append(pred)
+-        pred_dict['label'].append(label)
+-        pred_dict['id'].append(item.strip())
+-    # from multiprocessing import Pool
+-    # p = Pool(4)
+-    # ans = p.map(compute_video, input_lst)
+-    # me: disable multi-process because it often gets stuck
+-    ans = [compute_video(lst) for lst in input_lst]
+-    top1 = [x[1] for x in ans]
+-    top5 = [x[2] for x in ans]
+-    pred = [x[0] for x in ans]
+-    label = [x[3] for x in ans]
+-    final_top1 ,final_top5 = np.mean(top1), np.mean(top5)
+-
+-    # me: for saving feature in the last layer
+-    if args.save_feature:
+-        # get avg feature and pred
+-        for sample_id in overall_saved_features.keys():
+-            overall_saved_features[sample_id]['feature'] = np.mean(overall_saved_features[sample_id]['feature'], axis=0)
+-            overall_saved_features[sample_id]['pred'] = int(np.argmax(np.mean(overall_saved_features[sample_id]['prob'], axis=0)))
+-        feature_file = os.path.join(eval_path, 'overall_feature.pkl') if not best else os.path.join(eval_path, 'overall_feature_best.pkl')
+-        pickle.dump(overall_saved_features, open(feature_file, 'wb'))
+-
+-    return final_top1*100 ,final_top5*100, pred_dict
+-
+-def compute_video(lst):
+-    i, video_id, data, label = lst
+-    feat = [x for x in data]
+-    feat = np.mean(feat, axis=0)
+-    pred = np.argmax(feat)
+-    top1 = (int(pred) == int(label)) * 1.0
+-    top5 = (int(label) in np.argsort(-feat)[:5]) * 1.0
+-    return [pred, top1, top5, int(label)]
++import os
++import numpy as np
++import math
++import sys
++from typing import Iterable, Optional
++import torch
++from utils.mixup import Mixup
++from timm.utils import accuracy, ModelEma
++import utils
++from scipy.special import softmax
++import pickle
++
++def train_class_batch(model, samples, a, target, criterion):
++    outputs, feat = model(samples, a)
++    loss = criterion(outputs, target)
++    return loss, outputs, feat
++
++@torch.no_grad()
++def update_class_quene(sdl, outputs, feat, target):
++    sdl.update(feat, outputs, target)
++
++def get_loss_scale_for_deepspeed(model):
++    optimizer = model.optimizer
++    return optimizer.loss_scale if hasattr(optimizer, "loss_scale") else optimizer.cur_scale
++
++
++def train_one_epoch(model: torch.nn.Module, model2, sdl,
++                    criterion: torch.nn.Module,
++                    data_loader: Iterable, optimizer: torch.optim.Optimizer,
++                    device: torch.device, epoch: int, loss_scaler, max_norm: float = 0,
++                    model_ema: Optional[ModelEma] = None, mixup_fn: Optional[Mixup] = None, log_writer=None,
++                    start_steps=None, lr_schedule_values=None, wd_schedule_values=None,
++                    num_training_steps_per_epoch=None, update_freq=None, sdl_update_freq=None):
++    model.train(True)
++    
++    sdl_loss_fn = criterion['sdl_loss_fn']
++    criterion = criterion['criterion']
++    
++    sdl_loss_fn.update_weight(epoch) if sdl_loss_fn else None
++    
++    metric_logger = utils.MetricLogger(delimiter="  ")
++    metric_logger.add_meter('lr', utils.SmoothedValue(window_size=1, fmt='{value:.6f}'))
++    metric_logger.add_meter('min_lr', utils.SmoothedValue(window_size=1, fmt='{value:.6f}'))
++    header = 'Epoch: [{}]'.format(epoch)
++    print_freq = 10
++    
++    if loss_scaler is None:
++        model.zero_grad()
++        model.micro_steps = 0
++    else:
++        optimizer.zero_grad()
++
++    for data_iter_step, batch in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
++        samples, targets = batch[0], batch[1]
++        step = data_iter_step // update_freq
++        if step >= num_training_steps_per_epoch:
++            continue
++        it = start_steps + step  # global training iteration
++        # Update LR & WD for the first acc
++        if lr_schedule_values is not None or wd_schedule_values is not None and data_iter_step % update_freq == 0:
++            for i, param_group in enumerate(optimizer.param_groups):
++                if lr_schedule_values is not None:
++                    param_group["lr"] = lr_schedule_values[it] * param_group["lr_scale"]
++                if wd_schedule_values is not None and param_group["weight_decay"] > 0:
++                    param_group["weight_decay"] = wd_schedule_values[it]
++
++        ori_samples = samples.to(device, non_blocking=True)
++        ori_targets = targets.to(device, non_blocking=True)
++
++
++        if mixup_fn is not None:
++            samples, targets = mixup_fn(ori_samples, ori_targets)
++        else:
++            samples = samples.to(device, non_blocking=True)
++            targets = targets.to(device, non_blocking=True)
++        if loss_scaler is None:
++            samples = samples.half()
++            loss, output = train_class_batch(
++                model, samples, targets, criterion)
++        else:
++            with torch.cuda.amp.autocast():
++                a = model2(samples)
++                loss, output, feat = train_class_batch(
++                    model, samples, a, targets, criterion)
++        loss_value = loss.item()
++        
++        sdl_loss_vaule=-1.0
++        if sdl_loss_fn and epoch > 20:
++            soft_targets = sdl(feat, output, targets) # 计算 soft_targets
++            sdl_loss = sdl_loss_fn(output, soft_targets)
++            sdl_loss_vaule = sdl_loss.item()
++            loss += sdl_loss
++            
++        if not math.isfinite(loss_value):
++            print("Loss is {}, stopping training".format(loss_value))
++            sys.exit(1)
++
++        if loss_scaler is None:
++            loss /= update_freq
++            model.backward(loss)
++            model.step()
++
++            if (data_iter_step + 1) % update_freq == 0:
++                # model.zero_grad()
++                # Deepspeed will call step() & model.zero_grad() automatic
++                if model_ema is not None:
++                    model_ema.update(model)
++            grad_norm = None
++            loss_scale_value = get_loss_scale_for_deepspeed(model)
++        else:
++            # this attribute is added by timm on one optimizer (adahessian)
++            is_second_order = hasattr(optimizer, 'is_second_order') and optimizer.is_second_order
++            loss /= update_freq
++            grad_norm = loss_scaler(loss, optimizer, clip_grad=max_norm,
++                                    parameters=model.parameters(), create_graph=is_second_order,
++                                    update_grad=(data_iter_step + 1) % update_freq == 0)
++            if (data_iter_step + 1) % update_freq == 0:
++                optimizer.zero_grad()
++                if model_ema is not None:
++                    model_ema.update(model)
++            loss_scale_value = loss_scaler.state_dict()["scale"]
++
++        torch.cuda.synchronize()
++
++        if mixup_fn is None:
++            class_acc = (output.max(-1)[-1] == targets).float().mean()
++        else:
++            class_acc = None
++        metric_logger.update(loss=loss_value)
++        metric_logger.update(sdl_loss=sdl_loss_vaule)
++        metric_logger.update(class_acc=class_acc)
++        metric_logger.update(loss_scale=loss_scale_value)
++        
++        min_lr = 10.
++        max_lr = 0.
++        for group in optimizer.param_groups:
++            min_lr = min(min_lr, group["lr"])
++            max_lr = max(max_lr, group["lr"])
++
++        metric_logger.update(lr=max_lr)
++        metric_logger.update(min_lr=min_lr)
++        weight_decay_value = None
++        for group in optimizer.param_groups:
++            if group["weight_decay"] > 0:
++                weight_decay_value = group["weight_decay"]
++        metric_logger.update(weight_decay=weight_decay_value)
++        metric_logger.update(grad_norm=grad_norm)
++
++        if sdl_loss_fn and epoch%sdl_update_freq==0 and epoch >20:
++            with torch.cuda.amp.autocast():
++                with torch.no_grad():
++                    a = model2(ori_samples)
++                    outputs, feat = model(ori_samples, a)
++                    update_class_quene(sdl,outputs,feat,ori_targets)
++
++                
++        if log_writer is not None:
++            log_writer.update(loss=loss_value, head="loss")
++            log_writer.update(loss=sdl_loss_vaule, head="sdl_loss")
++            log_writer.update(class_acc=class_acc, head="loss")
++            log_writer.update(loss_scale=loss_scale_value, head="opt")
++            log_writer.update(lr=max_lr, head="opt")
++            log_writer.update(min_lr=min_lr, head="opt")
++            log_writer.update(weight_decay=weight_decay_value, head="opt")
++            log_writer.update(grad_norm=grad_norm, head="opt")
++
++            log_writer.set_step()
++
++    # gather the stats from all processes
++    metric_logger.synchronize_between_processes()
++    print("Averaged stats:", metric_logger)
++    return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
++
++
++@torch.no_grad()
++def validation_one_epoch(data_loader, model, model2, device):
++    criterion = torch.nn.CrossEntropyLoss()
++
++    metric_logger = utils.MetricLogger(delimiter="  ")
++    header = 'Val:'
++
++    # switch to evaluation mode
++    model.eval()
++
++    outputs, targets = [], []
++
++    for batch in metric_logger.log_every(data_loader, 10, header):
++        videos = batch[0]
++        target = batch[1]
++        videos = videos.to(device, non_blocking=True)
++        target = target.to(device, non_blocking=True)
++
++        # compute output
++        with torch.cuda.amp.autocast():
++            a = model2(videos)
++            output, _ = model(videos, a)
++            loss = criterion(output, target)
++
++        acc1, acc5 = accuracy(output, target, topk=(1, 5))
++        output, target = output.cpu().detach().numpy(), target.cpu().detach().numpy()
++        outputs.append(output)
++        targets.append(target)
++
++        batch_size = videos.shape[0]
++        metric_logger.update(loss=loss.item())
++        metric_logger.meters['acc1'].update(acc1.item(), n=batch_size)
++        metric_logger.meters['acc5'].update(acc5.item(), n=batch_size)
++    # me: cal total metrics across the val set
++    preds, labels = np.concatenate(outputs), np.concatenate(targets)
++    preds = np.argmax(preds, axis=1)
++    from sklearn.metrics import confusion_matrix, f1_score
++    conf_mat = confusion_matrix(y_pred=preds, y_true=labels)
++    class_acc = conf_mat.diagonal() / conf_mat.sum(axis=1)
++    uar = np.mean(class_acc)
++    war = conf_mat.trace() / conf_mat.sum()
++    weighted_f1 = f1_score(y_pred=preds, y_true=labels, average='weighted')
++    micro_f1 = f1_score(y_pred=preds, y_true=labels, average='micro')
++    macro_f1 = f1_score(y_pred=preds, y_true=labels, average='macro')
++    metric_logger.meters['uar'].update(uar, n=len(preds))
++    metric_logger.meters['war'].update(war, n=len(preds))
++    metric_logger.meters['weighted_f1'].update(weighted_f1, n=len(preds))
++    metric_logger.meters['micro_f1'].update(micro_f1, n=len(preds))
++    metric_logger.meters['macro_f1'].update(macro_f1, n=len(preds))
++
++    # gather the stats from all processes
++    metric_logger.synchronize_between_processes()
++    print('Class Acc:', class_acc)
++    print('* Acc@1 {top1.global_avg:.3f} Acc@5 {top5.global_avg:.3f} loss {losses.global_avg:.3f}'
++          .format(top1=metric_logger.acc1, top5=metric_logger.acc5, losses=metric_logger.loss))
++
++    print('* WAR {war.global_avg:.4f} UAR {uar.global_avg:.4f} weighted_f1 {weighted_f1.global_avg:.4f} micro_f1 {micro_f1.global_avg:.4f} macro_f1 {macro_f1.global_avg:.4f}'
++          .format(war=metric_logger.war, uar=metric_logger.uar, weighted_f1=metric_logger.weighted_f1, micro_f1=metric_logger.micro_f1, macro_f1=metric_logger.macro_f1))
++
++    return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
++
++
++@torch.no_grad()
++def final_test(data_loader, model, model2, device, file, save_feature=False):
++    criterion = torch.nn.CrossEntropyLoss()
++
++    metric_logger = utils.MetricLogger(delimiter="  ")
++    header = 'Test:'
++
++    # switch to evaluation mode
++    model.eval()
++    final_result = []
++
++    # me: for saving feature in the last layer
++    saved_features = {}
++
++    for batch in metric_logger.log_every(data_loader, 10, header):
++        videos = batch[0]
++        target = batch[1]
++        ids = batch[2]
++        chunk_nb = batch[3]
++        split_nb = batch[4]
++        videos = videos.to(device, non_blocking=True)
++        target = target.to(device, non_blocking=True)
++
++        # compute output
++        with torch.cuda.amp.autocast():
++            # me: for saving feature in the last layer
++            # if save_feature:
++            #     output, saved_feature = model(videos, save_feature=save_feature)
++            # else:
++            a = model2(videos)
++            output, saved_feature = model(videos, a)
++            loss = criterion(output, target)
++
++        for i in range(output.size(0)):
++            string = "{} {} {} {} {}\n".format(ids[i], \
++                                                str(output.data[i].cpu().numpy().tolist()), \
++                                                str(int(target[i].cpu().numpy())), \
++                                                str(int(chunk_nb[i].cpu().numpy())), \
++                                                str(int(split_nb[i].cpu().numpy())))
++            final_result.append(string)
++
++            # me: for saving feature in the last layer
++            if save_feature:
++                if ids[i] not in saved_features:
++                    saved_features[ids[i]] = {'chunk_id': [], 'split_id': [],
++                                              'label': int(target[i].cpu().numpy()),
++                                              'feature': [], 'logit': []}
++                saved_features[ids[i]]['chunk_id'].append(int(chunk_nb[i].cpu().numpy()))
++                saved_features[ids[i]]['split_id'].append(int(split_nb[i].cpu().numpy()))
++                saved_features[ids[i]]['feature'].append(saved_feature.data[i].cpu().numpy().tolist())
++                saved_features[ids[i]]['logit'].append(output.data[i].cpu().numpy().tolist())
++
++        acc1, acc5 = accuracy(output, target, topk=(1, 5))
++
++        batch_size = videos.shape[0]
++        metric_logger.update(loss=loss.item())
++        metric_logger.meters['acc1'].update(acc1.item(), n=batch_size)
++        metric_logger.meters['acc5'].update(acc5.item(), n=batch_size)
++
++    os.makedirs(os.path.dirname(os.path.abspath(file)), exist_ok=True)
++    with open(file, 'w') as f:
++        f.write("{}, {}\n".format(acc1, acc5))
++        for line in final_result:
++            f.write(line)
++
++    # me: for saving feature in the last layer
++    if save_feature:
++        feature_file = file.replace(file[-4:], '_feature.pkl')
++        pickle.dump(saved_features, open(feature_file, 'wb'))
++
++    # gather the stats from all processes
++    metric_logger.synchronize_between_processes()
++    print('* Acc@1 {top1.global_avg:.3f} Acc@5 {top5.global_avg:.3f} loss {losses.global_avg:.3f}'
++          .format(top1=metric_logger.acc1, top5=metric_logger.acc5, losses=metric_logger.loss))
++
++    return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
++
++
++def merge(eval_path, num_tasks, args, best=False):
++    dict_feats = {}
++    dict_label = {}
++    dict_pos = {}
++    print("Reading individual output files")
++
++    # me: for saving feature in the last layer
++    overall_saved_features = {}
++
++    for x in range(num_tasks):
++        file = os.path.join(eval_path, str(x) + '.txt') if not best else os.path.join(eval_path, str(x) + '_best.txt')
++        lines = open(file, 'r').readlines()[1:]
++        for line in lines:
++            line = line.strip()
++            name = line.split('[')[0]
++            label = line.split(']')[1].split(' ')[1]
++            chunk_nb = line.split(']')[1].split(' ')[2]
++            split_nb = line.split(']')[1].split(' ')[3]
++            data = np.fromstring(line.split('[')[1].split(']')[0], dtype=float, sep=',')
++            data = softmax(data)
++            if not name in dict_feats:
++                dict_feats[name] = []
++                dict_label[name] = 0
++                dict_pos[name] = []
++            if chunk_nb + split_nb in dict_pos[name]:
++                continue
++            dict_feats[name].append(data)
++            dict_pos[name].append(chunk_nb + split_nb)
++            dict_label[name] = label
++
++        # me: for saving feature in the last layer
++        if args.save_feature:
++            feature_file = file.replace(file[-4:], '_feature.pkl')
++            saved_features = pickle.load(open(feature_file, 'rb'))
++            for sample_id in saved_features.keys():
++                if sample_id not in overall_saved_features:
++                    overall_saved_features[sample_id] = {
++                        'chunk_split_id': [], # the only identifier for each view
++                        'label': saved_features[sample_id]['label'],
++                        'feature': [], 'prob': []}
++                chunk_ids = saved_features[sample_id]['chunk_id']
++                split_ids = saved_features[sample_id]['split_id']
++                for idx, (chunk_id, split_id) in enumerate(zip(chunk_ids, split_ids)):
++                    chunk_split_id = f"{chunk_id}_{split_id}"
++                    # avoid repetition
++                    if chunk_split_id not in overall_saved_features[sample_id]['chunk_split_id']:
++                        overall_saved_features[sample_id]['chunk_split_id'].append(chunk_split_id)
++                        overall_saved_features[sample_id]['feature'].append(saved_features[sample_id]['feature'][idx])
++                        # NOTE: do softmax, logit -> prob
++                        overall_saved_features[sample_id]['prob'].append(softmax(saved_features[sample_id]['logit'][idx]))
++
++
++    print("Computing final results")
++
++    input_lst = []
++    print(len(dict_feats))
++    # me: more metrics and save preds
++    pred_dict = {'id': [], 'label': [], 'pred': []}
++    for i, item in enumerate(dict_feats):
++        input_lst.append([i, item, dict_feats[item], dict_label[item]])
++        pred = int(np.argmax(np.mean(dict_feats[item], axis=0)))
++        label = int(dict_label[item])
++        pred_dict['pred'].append(pred)
++        pred_dict['label'].append(label)
++        pred_dict['id'].append(item.strip())
++    # from multiprocessing import Pool
++    # p = Pool(4)
++    # ans = p.map(compute_video, input_lst)
++    # me: disable multi-process because it often gets stuck
++    ans = [compute_video(lst) for lst in input_lst]
++    top1 = [x[1] for x in ans]
++    top5 = [x[2] for x in ans]
++    pred = [x[0] for x in ans]
++    label = [x[3] for x in ans]
++    final_top1 ,final_top5 = np.mean(top1), np.mean(top5)
++
++    # me: for saving feature in the last layer
++    if args.save_feature:
++        # get avg feature and pred
++        for sample_id in overall_saved_features.keys():
++            overall_saved_features[sample_id]['feature'] = np.mean(overall_saved_features[sample_id]['feature'], axis=0)
++            overall_saved_features[sample_id]['pred'] = int(np.argmax(np.mean(overall_saved_features[sample_id]['prob'], axis=0)))
++        feature_file = os.path.join(eval_path, 'overall_feature.pkl') if not best else os.path.join(eval_path, 'overall_feature_best.pkl')
++        pickle.dump(overall_saved_features, open(feature_file, 'wb'))
++
++    return final_top1*100 ,final_top5*100, pred_dict
++
++def compute_video(lst):
++    i, video_id, data, label = lst
++    feat = [x for x in data]
++    feat = np.mean(feat, axis=0)
++    pred = np.argmax(feat)
++    top1 = (int(pred) == int(label)) * 1.0
++    top5 = (int(label) in np.argsort(-feat)[:5]) * 1.0
++    return [pred, top1, top5, int(label)]
+diff --git a/run.sh b/run.sh
+index 4a8e889..2bd6d38 100644
+--- a/run.sh
++++ b/run.sh
+@@ -1,3 +1,7 @@
+-bash scripts/ft_dfew.sh
+-bash scripts/ft_ferv39k.sh
+-bash scripts/ft_mafw.sh
+\ No newline at end of file
++#!/usr/bin/env bash
++set -euo pipefail
++cd "$(dirname "$0")"
++
++bash ./scripts/ft_dfew.sh
++# bash ./scripts/ft_ferv39k.sh
++# bash ./scripts/ft_mafw.sh
+diff --git a/run_class_finetuning.py b/run_class_finetuning.py
+index 38cb8ac..a337b85 100755
+--- a/run_class_finetuning.py
++++ b/run_class_finetuning.py
+@@ -1,705 +1,720 @@
+-import argparse
+-import sys
+-import os
+-# startup_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+-# sys.path.insert(0, startup_dir)
+-import datetime
+-import numpy as np
+-import time
+-import torch
+-import torch.backends.cudnn as cudnn
+-import json
+-from functools import partial
+-from pathlib import Path
+-from collections import OrderedDict
+-import random
+-from utils.mixup import Mixup
+-from timm.models import create_model
+-from timm.loss import LabelSmoothingCrossEntropy, SoftTargetCrossEntropy
+-from timm.utils import ModelEma
+-from utils.optim_factory import create_optimizer, get_parameter_groups, LayerDecayValueAssigner
+-import torch.multiprocessing as mp
+-
+-from datasets import build_dataset
+-from engine_for_finetuning import train_one_epoch, validation_one_epoch, final_test, merge
+-from utils import NativeScalerWithGradNormCount as NativeScaler
+-from utils import  multiple_samples_collate
+-import utils
+-import utils.loss
+-import model_finetuning
+-
+-from SDL import *
+-from landmark import Landmark
+-
+-def get_args():
+-    parser = argparse.ArgumentParser('VideoMAE fine-tuning and evaluation script for video classification', add_help=False)
+-    parser.add_argument('--batch_size', default=64, type=int)
+-    parser.add_argument('--epochs', default=30, type=int)
+-    parser.add_argument('--update_freq', default=1, type=int)
+-    parser.add_argument('--save_ckpt_freq', default=1, type=int)
+-
+-    # Model parameters
+-    parser.add_argument('--model', default='vit_base_patch16_224', type=str, metavar='MODEL',
+-                        help='Name of model to train')
+-    parser.add_argument('--tubelet_size', type=int, default= 2)
+-    parser.add_argument('--input_size', default=224, type=int,
+-                        help='videos input size')
+-
+-
+-    parser.add_argument('--disable_eval_during_finetuning', action='store_true', default=False)
+-    parser.add_argument('--model_ema', action='store_true', default=False)
+-    parser.add_argument('--model_ema_decay', type=float, default=0.9999, help='')
+-    parser.add_argument('--model_ema_force_cpu', action='store_true', default=False, help='')
+-
+-    # Optimizer parameters
+-    parser.add_argument('--opt', default='adamw', type=str, metavar='OPTIMIZER',
+-                        help='Optimizer (default: "adamw"')
+-    parser.add_argument('--opt_eps', default=1e-8, type=float, metavar='EPSILON',
+-                        help='Optimizer Epsilon (default: 1e-8)')
+-    parser.add_argument('--opt_betas', default=None, type=float, nargs='+', metavar='BETA',
+-                        help='Optimizer Betas (default: None, use opt default)')
+-    parser.add_argument('--clip_grad', type=float, default=None, metavar='NORM',
+-                        help='Clip gradient norm (default: None, no clipping)')
+-    parser.add_argument('--momentum', type=float, default=0.9, metavar='M',
+-                        help='SGD momentum (default: 0.9)')
+-    parser.add_argument('--weight_decay', type=float, default=0.05,
+-                        help='weight decay (default: 0.05)')
+-    parser.add_argument('--weight_decay_end', type=float, default=None, help="""Final value of the
+-        weight decay. We use a cosine schedule for WD and using a larger decay by
+-        the end of training improves performance for ViTs.""")
+-
+-    parser.add_argument('--lr', type=float, default=1e-5, metavar='LR',
+-                        help='learning rate (default: 1e-5)')
+-    parser.add_argument('--layer_decay', type=float, default=1.0)
+-
+-    parser.add_argument('--warmup_lr', type=float, default=1e-7, metavar='LR',
+-                        help='warmup learning rate (default: 1e-6)')
+-    parser.add_argument('--min_lr', type=float, default=1e-8, metavar='LR',
+-                        help='lower lr bound for cyclic schedulers that hit 0 (1e-5)')
+-
+-    parser.add_argument('--warmup_epochs', type=int, default=2, metavar='N',
+-                        help='epochs to warmup LR, if scheduler supports')
+-    parser.add_argument('--warmup_steps', type=int, default=-1, metavar='N',
+-                        help='num of steps to warmup LR, will overload warmup_epochs if set > 0')
+-
+-    # Augmentation parameters
+-    parser.add_argument('--color_jitter', type=float, default=0.4, metavar='PCT',
+-                        help='Color jitter factor (default: 0.4)')
+-    parser.add_argument('--num_sample', type=int, default=2,
+-                        help='Repeated_aug (default: 2)')
+-    parser.add_argument('--aa', type=str, default='rand-m7-n4-mstd0.5-inc1', metavar='NAME',
+-                        help='Use AutoAugment policy. "v0" or "original". " + "(default: rand-m7-n4-mstd0.5-inc1)'),
+-    parser.add_argument('--smoothing', type=float, default=0.1,
+-                        help='Label smoothing (default: 0.1)')
+-    parser.add_argument('--train_interpolation', type=str, default='bicubic',
+-                        help='Training interpolation (random, bilinear, bicubic default: "bicubic")')
+-    parser.add_argument('--augment', action='store_true', default=True, help='Use data augment')
+-    parser.set_defaults(augment=True)
+-    
+-    # Evaluation parameters
+-    parser.add_argument('--crop_pct', type=float, default=None)
+-    parser.add_argument('--short_side_size', type=int, default=224)
+-    parser.add_argument('--test_num_segment', type=int, default=5)
+-    parser.add_argument('--test_num_crop', type=int, default=3)
+-    
+-    # Random Erase params
+-    parser.add_argument('--reprob', type=float, default=0.25, metavar='PCT',
+-                        help='Random erase prob (default: 0.25)')
+-    parser.add_argument('--remode', type=str, default='pixel',
+-                        help='Random erase mode (default: "pixel")')
+-    parser.add_argument('--recount', type=int, default=1,
+-                        help='Random erase count (default: 1)')
+-    parser.add_argument('--resplit', action='store_true', default=False,
+-                        help='Do not random erase first (clean) augmentation split')
+-
+-    # Mixup params
+-    parser.add_argument('--mixup', type=float, default=0.8,
+-                        help='mixup alpha, mixup enabled if > 0.')
+-    parser.add_argument('--cutmix', type=float, default=1.0,
+-                        help='cutmix alpha, cutmix enabled if > 0.')
+-    parser.add_argument('--cutmix_minmax', type=float, nargs='+', default=None,
+-                        help='cutmix min/max ratio, overrides alpha and enables cutmix if set (default: None)')
+-    parser.add_argument('--mixup_prob', type=float, default=1.0,
+-                        help='Probability of performing mixup or cutmix when either/both is enabled')
+-    parser.add_argument('--mixup_switch_prob', type=float, default=0.5,
+-                        help='Probability of switching to cutmix when both mixup and cutmix enabled')
+-    parser.add_argument('--mixup_mode', type=str, default='batch',
+-                        help='How to apply mixup/cutmix params. Per "batch", "pair", or "elem"')
+-    parser.add_argument('--ban_mixup', action='store_true', default=False, help='ban mixup')
+-    # Finetuning params
+-    parser.add_argument('--finetune', default='', help='finetune from checkpoint')
+-    parser.add_argument('--model_key', default='model|module', type=str)
+-    parser.add_argument('--model_prefix', default='', type=str)
+-    parser.add_argument('--init_scale', default=0.001, type=float)
+-    parser.add_argument('--use_mean_pooling', action='store_true')
+-    parser.set_defaults(use_mean_pooling=True)
+-    parser.add_argument('--use_cls', action='store_false', dest='use_mean_pooling')
+-
+-    # Dataset parameters
+-    parser.add_argument('--data_path', default='/path/to/list_kinetics-400', type=str,
+-                        help='dataset path')
+-    parser.add_argument('--train_label_path', default='/path/to/list_kinetics-400/train.csv', type=str,
+-                        help='train label path')
+-    parser.add_argument('--test_label_path', default='/path/to/list_kinetics-400/test.csv', type=str,
+-                        help='test label path')
+-    parser.add_argument('--eval_data_path', default=None, type=str,
+-                        help='dataset path for evaluation')
+-    parser.add_argument('--nb_classes', default=400, type=int,
+-                        help='number of the classification types')
+-    parser.add_argument('--imagenet_default_mean_and_std', default=True, action='store_true')
+-    parser.add_argument('--num_segments', type=int, default= 1)
+-    parser.add_argument('--num_frames', type=int, default= 16)
+-    parser.add_argument('--sampling_rate', type=int, default= 1)
+-    parser.add_argument('--data_set', default='DFEW', choices=['DFEW', 'FERV39k', 'MAFW'],
+-                        type=str, help='dataset')
+-    parser.add_argument('--output_dir', default='',
+-                        help='path where to save, empty for no saving')
+-    parser.add_argument('--log_dir', default=None,
+-                        help='path where to tensorboard log')
+-    parser.add_argument('--device', default='cuda',
+-                        help='device to use for training / testing')
+-    parser.add_argument('--seed', default=0, type=int)
+-    parser.add_argument('--resume', default='',
+-                        help='resume from checkpoint')
+-    parser.add_argument('--auto_resume', action='store_true')
+-    parser.add_argument('--no_auto_resume', action='store_false', dest='auto_resume')
+-    parser.set_defaults(auto_resume=True)
+-
+-    parser.add_argument('--save_ckpt', action='store_true')
+-    parser.add_argument('--no_save_ckpt', action='store_false', dest='save_ckpt')
+-    parser.set_defaults(save_ckpt=True)
+-
+-    parser.add_argument('--start_epoch', default=0, type=int, metavar='N',
+-                        help='start epoch')
+-    parser.add_argument('--eval', action='store_true',
+-                        help='Perform evaluation only')
+-    parser.add_argument('--dist_eval', action='store_true', default=False,
+-                        help='Enabling distributed evaluation')
+-    parser.add_argument('--num_workers', default=4, type=int)
+-    parser.add_argument('--pin_mem', action='store_true',
+-                        help='Pin CPU memory in DataLoader for more efficient (sometimes) transfer to GPU.')
+-    parser.add_argument('--no_pin_mem', action='store_false', dest='pin_mem')
+-    parser.set_defaults(pin_mem=True)
+-
+-    # distributed training parameters
+-    parser.add_argument('--world_size', default=1, type=int,
+-                        help='number of distributed processes')
+-    parser.add_argument('--local_rank', default=-1, type=int)
+-    parser.add_argument('--dist_on_itp', action='store_true')
+-    parser.add_argument('--dist_url', default='env://',
+-                        help='url used to set up distributed training')
+-
+-    parser.add_argument('--enable_deepspeed', action='store_true', default=False)
+-
+-
+-    parser.add_argument('--val_metric', type=str, default='acc1', choices=['acc1', 'acc5', 'war', 'uar', 'weighted_f1', 'micro_f1', 'macro_f1'],
+-                        help='validation metric for saving best ckpt')
+-    parser.add_argument('--depth', default=None, type=int,
+-                        help='specify model depth, NOTE: only works when no_depth model is used!')
+-
+-    parser.add_argument('--save_feature', action='store_true', default=False)
+-
+-    parser.add_argument('--K', type=int, default=2, help='TopK Class Sample')
+-    parser.add_argument('--qs', type=int, default=16, help='quene size')
+-    parser.add_argument('--sdl', action='store_true', default=False, help='SDL loss')
+-    parser.add_argument('--sdl_update_freq', type=int, default=50, help='SDL update frequency')
+-    parser.add_argument('--backbone', type=str, default='MobileFaceNet', help='Facial landmark detector backbone')
+-    parser.add_argument('--use_bds', action='store_true',
+-                        default=False, help='Enable ImbalancedDatasetSampler')
+-    parser.add_argument('--fix_lgp', action='store_true',
+-                        default=False, help='Fix landmark guided prompter')
+-    parser.add_argument('--drop_head', action='store_true',
+-                        default=False, help='Drop head Feature')
+-    parser.add_argument('--scale_factor', type=float,
+-                        default=0.25, help='Adapter scale factor')
+-    parser.add_argument('--dropout_ratio', type=float,
+-                        default=0.5, help='I3D head Droupt')
+-    
+-    known_args, _ = parser.parse_known_args()
+-
+-    if known_args.enable_deepspeed:
+-        try:
+-            import deepspeed
+-            from deepspeed import DeepSpeedConfig
+-            parser = deepspeed.add_config_arguments(parser)
+-            ds_init = deepspeed.initialize
+-        except:
+-            print("Please 'pip install deepspeed'")
+-            exit(0)
+-    else:
+-        ds_init = None
+-    
+-    return parser.parse_args(), ds_init
+-
+-
+-def main(local_rank, nprocs, args, ds_init):
+-    args.local_rank = local_rank
+-    args.world_size = nprocs
+-    utils.init_distributed_mode(args)
+-    print("init !")
+-    if ds_init is not None:
+-        utils.create_ds_config(args)
+-
+-    print(args)
+-
+-    device = torch.device(args.device)
+-
+-    # fix the seed for reproducibility
+-    seed = args.seed + utils.get_rank()
+-    torch.manual_seed(seed)
+-    np.random.seed(seed)
+-    # random.seed(seed)
+-
+-    cudnn.benchmark = True
+-
+-    dataset_train, args.nb_classes = build_dataset(is_train=True, test_mode=False, args=args)
+-    if args.disable_eval_during_finetuning:
+-        dataset_val = None
+-    else:
+-        dataset_val, _ = build_dataset(is_train=False, test_mode=False, args=args)
+-    dataset_test, _ = build_dataset(is_train=False, test_mode=True, args=args)
+-    
+-
+-    num_tasks = utils.get_world_size()
+-    global_rank = utils.get_rank()
+-    
+-    sampler_train = None
+-    if args.use_bds:
+-        sampler_train = utils.ImbalancedDatasetSampler(dataset_train)
+-        sampler_train = utils.DistributedSamplerWrapper(sampler_train, num_replicas=num_tasks, rank=global_rank, shuffle=True)
+-
+-    else:    
+-        sampler_train = torch.utils.data.DistributedSampler(
+-            dataset_train, num_replicas=num_tasks, rank=global_rank, shuffle=True
+-        )
+-    print("Sampler_train = %s" % str(sampler_train))
+-    if args.dist_eval:
+-        if len(dataset_val) % num_tasks != 0:
+-            print('Warning: Enabling distributed evaluation with an eval dataset not divisible by process number. '
+-                    'This will slightly alter validation results as extra duplicate entries are added to achieve '
+-                    'equal num of samples per-process.')
+-        sampler_val = torch.utils.data.DistributedSampler(
+-            dataset_val, num_replicas=num_tasks, rank=global_rank, shuffle=False)
+-        sampler_test = torch.utils.data.DistributedSampler(
+-            dataset_test, num_replicas=num_tasks, rank=global_rank, shuffle=False)
+-    else:
+-        sampler_val = torch.utils.data.SequentialSampler(dataset_val)
+-        sampler_test = torch.utils.data.DistributedSampler(
+-            dataset_test, num_replicas=num_tasks, rank=global_rank, shuffle=False)
+-
+-    if global_rank == 0 and args.log_dir is not None:
+-        os.makedirs(args.log_dir, exist_ok=True)
+-        log_writer = utils.TensorboardLogger(log_dir=args.log_dir)
+-    else:
+-        log_writer = None
+-
+-    if args.num_sample > 1:
+-        collate_func = partial(multiple_samples_collate, fold=False)
+-    else:
+-        collate_func = None
+-
+-    data_loader_train = torch.utils.data.DataLoader(
+-        dataset_train, sampler=sampler_train,
+-        batch_size=args.batch_size,
+-        num_workers=args.num_workers,
+-        pin_memory=args.pin_mem,
+-        drop_last=True,
+-        collate_fn=collate_func,
+-    )
+-
+-    if dataset_val is not None:
+-        data_loader_val = torch.utils.data.DataLoader(
+-            dataset_val, sampler=sampler_val,
+-            batch_size=int(1.5 * args.batch_size),
+-            num_workers=args.num_workers,
+-            pin_memory=args.pin_mem,
+-            drop_last=False
+-        )
+-    else:
+-        data_loader_val = None
+-
+-    if dataset_test is not None:
+-        data_loader_test = torch.utils.data.DataLoader(
+-            dataset_test, sampler=sampler_test,
+-            batch_size=args.batch_size,
+-            num_workers=args.num_workers,
+-            pin_memory=args.pin_mem,
+-            drop_last=False
+-        )
+-    else:
+-        data_loader_test = None
+-
+-    mixup_fn = None
+-    mixup_active = args.mixup > 0 or args.cutmix > 0. or args.cutmix_minmax is not None
+-    if mixup_active:
+-        print("Mixup is activated!")
+-        mixup_fn = Mixup(
+-            mixup_alpha=args.mixup, cutmix_alpha=args.cutmix, cutmix_minmax=args.cutmix_minmax,
+-            prob=args.mixup_prob, switch_prob=args.mixup_switch_prob, mode=args.mixup_mode,
+-            label_smoothing=args.smoothing, num_classes=args.nb_classes)
+-
+-    if 'no_depth' in args.model and args.depth is not None:
+-        print(f"==> Note: use custom model depth={args.depth}!")
+-        model = create_model(
+-            args.model,
+-            pretrained=args.finetune,
+-            num_classes=args.nb_classes,
+-            adapter_scale=args.scale_factor,
+-            num_frames=args.num_frames * args.num_segments,
+-            in_chans_l=128 if args.backbone != 'MobileNet' else 96
+-        )
+-    else:
+-        in_chans_l=128 if not args.backbone.startswith('MobileNet') else 96
+-        if args.backbone=='MobileNetV2_56':
+-            in_chans_l=24
+-        model = create_model(
+-            args.model,
+-            pretrained=args.finetune,
+-            num_classes=args.nb_classes,
+-            adapter_scale=args.scale_factor,
+-            head_dropout_ratio=args.dropout_ratio,
+-            num_frames=args.num_frames * args.num_segments,
+-            in_chans_l=in_chans_l
+-        )
+-    
+-
+-    sdl=None
+-    if args.sdl:
+-        sdl = SDL(args.nb_classes, k=args.K, size=args.qs).to(device)
+-    else:
+-        print(f'SDL: {args.sdl}, do not use sdl loss')
+-        
+-    model2 = Landmark(args.backbone)
+-    patch_size = model.patch_embed.patch_size
+-    print("Patch size = %s" % str(patch_size))
+-    print(f'Modified {args.model} classifier: {model.get_classifier()}')
+-    ## freeze some parameters
+-    for name, param in model.named_parameters():
+-        if 'temporal_embedding' not in name and 'temporal_attn' not in name and 'cls_token_t' not in name and 'ln_post' not in name and 'cls_head' not in name and 'Adapter' not in name and 'head' not in name and 'prompt' not in name:
+-            param.requires_grad = False
+-        if args.fix_lgp and 'prompt' in name and 'Adapter' not in name: 
+-            param.requires_grad = False
+-           
+-    # for name, param in model.named_parameters():
+-    #     print('{}: {}'.format(name, param.requires_grad))
+-
+-    args.window_size = (args.num_frames // 2, args.input_size // patch_size[0], args.input_size // patch_size[1])
+-    args.patch_size = patch_size
+-
+-
+-    model.to(device)
+-    model2.to(device)
+-    model2.eval()
+-    
+-    model_ema = None
+-    if args.model_ema:
+-        model_ema = ModelEma(
+-            model,
+-            decay=args.model_ema_decay,
+-            device='cpu' if args.model_ema_force_cpu else '',
+-            resume='')
+-        print("Using EMA with decay = %.8f" % args.model_ema_decay)
+-
+-    model_without_ddp = model
+-    n_parameters = sum(p.numel() for p in model.parameters() if p.requires_grad)
+-
+-    # print("Model = %s" % str(model_without_ddp))
+-    print('number of params:', n_parameters)
+-    num_param = sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6
+-    num_total_param = sum(p.numel() for p in model.parameters()) / 1e6
+-    print('Number of total parameters: {} M, tunable parameters: {} M'.format(num_total_param, num_param))
+-    
+-    total_batch_size = args.batch_size * args.update_freq * utils.get_world_size()
+-    num_training_steps_per_epoch = len(dataset_train) // total_batch_size
+-
+-    args.lr = args.lr * total_batch_size / 8
+-    args.min_lr = args.min_lr * total_batch_size / 256
+-    args.warmup_lr = args.warmup_lr * total_batch_size / 256
+-    print("LR = %.8f" % args.lr)
+-    print("Batch size = %d" % total_batch_size)
+-    print("Update frequent = %d" % args.update_freq)
+-    print("Number of training examples = %d" % len(dataset_train))
+-    print("Number of training training per epoch = %d" % num_training_steps_per_epoch)
+-
+-    
+-    if args.layer_decay < 1.0:
+-        num_layers = model_without_ddp.get_num_layers()
+-        assigner = LayerDecayValueAssigner(list(args.layer_decay ** (num_layers + 1 - i) for i in range(num_layers + 2)))
+-    else:
+-        assigner = None
+-        
+-    
+-    if assigner is not None:
+-        print("Assigned values = %s" % str(assigner.values))
+-
+-    skip_weight_decay_list = model.no_weight_decay()
+-    print("Skip weight decay list: ", skip_weight_decay_list)
+-
+-    if args.enable_deepspeed:
+-        loss_scaler = None
+-        optimizer_params = get_parameter_groups(
+-            model, args.weight_decay, skip_weight_decay_list,
+-            assigner.get_layer_id if assigner is not None else None,
+-            assigner.get_scale if assigner is not None else None)
+-        model, optimizer, _, _ = ds_init(
+-            args=args, model=model, model_parameters=optimizer_params, dist_init_required=not args.distributed,
+-        )
+-
+-        print("model.gradient_accumulation_steps() = %d" % model.gradient_accumulation_steps())
+-        assert model.gradient_accumulation_steps() == args.update_freq
+-    else:
+-        if args.distributed:
+-            model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[args.gpu], find_unused_parameters=True)
+-            model_without_ddp = model.module
+-
+-        optimizer = create_optimizer(
+-            args, model_without_ddp, skip_list=skip_weight_decay_list,
+-            get_num_layer=assigner.get_layer_id if assigner is not None else None, 
+-            get_layer_scale=assigner.get_scale if assigner is not None else None)
+-        loss_scaler = NativeScaler()
+-
+-    print("Use step level LR scheduler!")
+-    lr_schedule_values = utils.cosine_scheduler(
+-        args.lr, args.min_lr, args.epochs, num_training_steps_per_epoch,
+-        warmup_epochs=args.warmup_epochs, warmup_steps=args.warmup_steps,
+-    )
+-    if args.weight_decay_end is None:
+-        args.weight_decay_end = args.weight_decay
+-    wd_schedule_values = utils.cosine_scheduler(
+-        args.weight_decay, args.weight_decay_end, args.epochs, num_training_steps_per_epoch)
+-    print("Max WD = %.7f, Min WD = %.7f" % (max(wd_schedule_values), min(wd_schedule_values)))
+-    if mixup_fn is not None and not args.ban_mixup:
+-        # smoothing is handled with mixup label transform
+-        criterion = SoftTargetCrossEntropy()
+-    elif args.smoothing > 0.:
+-        mixup_fn=None
+-        criterion = LabelSmoothingCrossEntropy(smoothing=args.smoothing)
+-    else:
+-        mixup_fn=None
+-        criterion = torch.nn.CrossEntropyLoss()
+-    print(mixup_fn, args.ban_mixup)
+-    print("criterion = %s" % str(criterion))
+-    
+-    sdl_loss_fn=None
+-    if args.sdl:
+-        sdl_loss_fn = utils.loss.BCEWithLogitsLoss()
+-        print("sdl_loss_fn = %s" % str(sdl_loss_fn))
+-    
+-    criterion = {
+-        'criterion':criterion,
+-        'sdl_loss_fn':sdl_loss_fn
+-    }    
+-        
+-    utils.auto_load_model(
+-        args=args, model=model, model_without_ddp=model_without_ddp,
+-        optimizer=optimizer, loss_scaler=loss_scaler, model_ema=model_ema)
+-
+-    if args.eval:
+-        # test_stats = validation_one_epoch(data_loader_val, model, model2, device)
+-        preds_file = os.path.join(args.output_dir, str(global_rank) + '.txt')
+-        test_stats = final_test(data_loader_test, model, model2, device, preds_file, save_feature=args.save_feature)
+-        torch.distributed.barrier()
+-        if global_rank == 0:
+-            print("Start merging results...")
+-            final_top1 ,final_top5, pred_dict = merge(args.output_dir, num_tasks, args)
+-            print(f"Accuracy of the network on the {len(dataset_test)} test videos: Top-1: {final_top1:.2f}%, Top-5: {final_top5:.2f}%")
+-            log_stats = {'Final Top-1': final_top1,
+-                        'Final Top-5': final_top5}
+-            # me: more metrics
+-            from sklearn.metrics import confusion_matrix, f1_score
+-            preds, labels = pred_dict['pred'], pred_dict['label']
+-            print(f'Total test samples: {len(preds)}')
+-            conf_mat = confusion_matrix(y_pred=preds, y_true=labels)
+-            print(f'Confusion Matrix:\n{conf_mat}')
+-            class_acc = conf_mat.diagonal() / conf_mat.sum(axis=1)
+-            print(f"Class Accuracies: {[f'{i:.2%}' for i in class_acc]}")
+-            uar = np.mean(class_acc)
+-            war = conf_mat.trace() / conf_mat.sum()
+-            print(f'UAR: {uar:.2%}, WAR: {war:.2%}')
+-            weighted_f1 = f1_score(y_pred=preds, y_true=labels, average='weighted')
+-            micro_f1 = f1_score(y_pred=preds, y_true=labels, average='micro')
+-            macro_f1 = f1_score(y_pred=preds, y_true=labels, average='macro')
+-            print(f'Weighted F1: {weighted_f1:.4f}, micro F1: {micro_f1:.4f}, macro F1: {macro_f1:.4f}')
+-
+-            if args.output_dir and utils.is_main_process():
+-                with open(os.path.join(args.output_dir, "log.txt"), mode="a", encoding="utf-8") as f:
+-                    f.write(json.dumps(log_stats) + "\n")
+-                    f.write(f'Final UAR: {uar:.2%}, Final WAR: {war:.2%}\n')
+-                    f.write(f'Final Confusion Matrix:\n{conf_mat}\n')
+-                    f.write(f'Final Class Accuracies: {[f"{i:.2%}" for i in class_acc]}\n')
+-                    f.write(f'Final Weighted F1: {weighted_f1:.4f}, Final Micro F1: {micro_f1:.4f}, Final Macro F1: {macro_f1:.4f}\n')
+-
+-                import pandas as pd
+-                df = pd.DataFrame(pred_dict)
+-                df.to_csv(os.path.join(args.output_dir, 'pred.csv'), index=False)
+-
+-        exit(0)
+-        
+-    print(f"Start training for {args.epochs} epochs")
+-    start_time = time.time()
+-    best_metric = -1e8 if args.val_metric not in ['loss'] else 1e8
+-    best_epoch = None
+-    for epoch in range(args.start_epoch, args.epochs):
+-        if args.distributed:
+-            data_loader_train.sampler.set_epoch(epoch)
+-        if log_writer is not None:
+-            log_writer.set_step(epoch * num_training_steps_per_epoch * args.update_freq)
+-        train_stats = train_one_epoch(
+-            model, model2, sdl, criterion, data_loader_train, optimizer,
+-            device, epoch, loss_scaler, args.clip_grad, model_ema, mixup_fn,
+-            log_writer=log_writer, start_steps=epoch * num_training_steps_per_epoch,
+-            lr_schedule_values=lr_schedule_values, wd_schedule_values=wd_schedule_values,
+-            num_training_steps_per_epoch=num_training_steps_per_epoch, update_freq=args.update_freq,sdl_update_freq=args.sdl_update_freq
+-        )
+-        if args.output_dir and args.save_ckpt:
+-            utils.save_model(
+-                args=args, model=model, model_without_ddp=model_without_ddp, optimizer=optimizer,
+-                loss_scaler=loss_scaler, epoch=epoch, model_ema=model_ema)
+-        if data_loader_val is not None:
+-            test_stats = validation_one_epoch(data_loader_val, model, model2, device)
+-            print(f"Accuracy of the network on the {len(dataset_val)} val videos: {test_stats['acc1']:.1f}%")
+-            if (args.val_metric not in ['loss'] and best_metric < test_stats[args.val_metric]) or \
+-                (args.val_metric in ['loss'] and best_metric > test_stats[args.val_metric]):
+-                best_metric = test_stats[args.val_metric]
+-                best_epoch = epoch
+-                if args.output_dir and args.save_ckpt:
+-                    utils.save_model(
+-                        args=args, model=model, model_without_ddp=model_without_ddp, optimizer=optimizer,
+-                        loss_scaler=loss_scaler, epoch=epoch, model_ema=model_ema, is_best=True)
+-
+-            print(f"Best '{args.val_metric.upper()}': {best_metric:.4f}% (epoch={best_epoch})")
+-            if log_writer is not None:
+-                log_writer.update(val_acc1=test_stats['acc1'], head="perf", step=epoch)
+-                log_writer.update(val_acc5=test_stats['acc5'], head="perf", step=epoch)
+-                log_writer.update(val_loss=test_stats['loss'], head="perf", step=epoch)
+-
+-            log_stats = {**{f'train_{k}': v for k, v in train_stats.items()},
+-                         **{f'val_{k}': v for k, v in test_stats.items()},
+-                         'epoch': epoch,
+-                         'n_parameters': n_parameters}
+-        else:
+-            log_stats = {**{f'train_{k}': v for k, v in train_stats.items()},
+-                         'epoch': epoch,
+-                         'n_parameters': n_parameters}
+-        if args.output_dir and utils.is_main_process():
+-            if log_writer is not None:
+-                log_writer.flush()
+-            with open(os.path.join(args.output_dir, "log.txt"), mode="a", encoding="utf-8") as f:
+-                f.write(json.dumps(log_stats) + "\n")
+-        remain_time = (time.time() - start_time)/(epoch - args.start_epoch + 1) * (args.epochs - epoch - 1)
+-        remain_time_str = str(datetime.timedelta(seconds=int(remain_time)))
+-        print(f"Remain time: {remain_time_str}")
+-
+-    preds_file = os.path.join(args.output_dir, str(global_rank) + '.txt')
+-    test_stats = final_test(data_loader_test, model, model2, device, preds_file, save_feature=args.save_feature)
+-
+-    torch.distributed.barrier()
+-
+-    if global_rank == 0:
+-        print("Start merging results...")
+-        # me: original merge
+-        final_top1, final_top5, pred_dict = merge(args.output_dir, num_tasks, args)
+-        print(f"Accuracy of the network on the {len(dataset_test)} test videos using last epoch model: Top-1: {final_top1:.2f}%, Top-5: {final_top5:.2f}%")
+-        log_stats = {'Final Top-1 (last epoch)': final_top1,
+-                     'Final Top-5 (last epoch)': final_top5}
+-        # me: more metrics
+-        from sklearn.metrics import confusion_matrix, f1_score
+-        preds, labels = pred_dict['pred'], pred_dict['label']
+-        print(f'Total test samples: {len(preds)}')
+-        conf_mat = confusion_matrix(y_pred=preds, y_true=labels)
+-        print(f'Confusion Matrix:\n{conf_mat}')
+-        class_acc = conf_mat.diagonal() / conf_mat.sum(axis=1)
+-        print(f"Class Accuracies: {[f'{i:.2%}' for i in class_acc]}")
+-        uar = np.mean(class_acc)
+-        war = conf_mat.trace() / conf_mat.sum()
+-        print(f'UAR: {uar:.2%}, WAR: {war:.2%}')
+-        weighted_f1 = f1_score(y_pred=preds, y_true=labels, average='weighted')
+-        micro_f1 = f1_score(y_pred=preds, y_true=labels, average='micro')
+-        macro_f1 = f1_score(y_pred=preds, y_true=labels, average='macro')
+-        print(f'Weighted F1: {weighted_f1:.4f}, micro F1: {micro_f1:.4f}, macro F1: {macro_f1:.4f}')
+-
+-        if args.output_dir and utils.is_main_process():
+-            with open(os.path.join(args.output_dir, "log.txt"), mode="a", encoding="utf-8") as f:
+-                # last
+-                f.write(f"Evaluation on the test set using last epoch model:\n")
+-                f.write(json.dumps(log_stats) + "\n")
+-                # me: save to log.txt
+-                f.write(f'Final UAR: {uar:.2%}, Final WAR: {war:.2%}\n')
+-                f.write(f'Final Confusion Matrix:\n{conf_mat}\n')
+-                f.write(f'Final Class Accuracies: {[f"{i:.2%}" for i in class_acc]}\n')
+-                f.write(f'Final Weighted F1: {weighted_f1:.4f}, Final Micro F1: {micro_f1:.4f}, Final Macro F1: {macro_f1:.4f}\n')
+-            # me: save preds and labels
+-            import pandas as pd
+-            # last
+-            df = pd.DataFrame(pred_dict)
+-            df.to_csv(os.path.join(args.output_dir, 'pred.csv'), index=False)
+-
+-    print('Final test on the best epoch model')
+-    checkpoint = torch.load(os.path.join(args.output_dir, 'checkpoint-best.pth'), map_location='cpu')
+-    model_without_ddp.load_state_dict(checkpoint['model'])
+-    
+-    preds_file = os.path.join(args.output_dir, str(global_rank) + '.txt')
+-    test_stats = final_test(data_loader_test, model, model2,
+-                            device, preds_file, save_feature=args.save_feature)
+-
+-    torch.distributed.barrier()
+-
+-    if global_rank == 0:
+-        print("Start merging results...")
+-        # me: original merge
+-        final_top1, final_top5, pred_dict = merge(
+-            args.output_dir, num_tasks, args)
+-        print(
+-            f"Accuracy of the network on the {len(dataset_test)} test videos using best epoch model: Top-1: {final_top1:.2f}%, Top-5: {final_top5:.2f}%")
+-        log_stats = {'Final Top-1 (best epoch)': final_top1,
+-                     'Final Top-5 (best epoch)': final_top5}
+-        # me: more metrics
+-        from sklearn.metrics import confusion_matrix, f1_score
+-        preds, labels = pred_dict['pred'], pred_dict['label']
+-        print(f'Total test samples: {len(preds)}')
+-        conf_mat = confusion_matrix(y_pred=preds, y_true=labels)
+-        print(f'Confusion Matrix:\n{conf_mat}')
+-        class_acc = conf_mat.diagonal() / conf_mat.sum(axis=1)
+-        print(f"Class Accuracies: {[f'{i:.2%}' for i in class_acc]}")
+-        uar = np.mean(class_acc)
+-        war = conf_mat.trace() / conf_mat.sum()
+-        print(f'UAR: {uar:.2%}, WAR: {war:.2%}')
+-        weighted_f1 = f1_score(y_pred=preds, y_true=labels, average='weighted')
+-        micro_f1 = f1_score(y_pred=preds, y_true=labels, average='micro')
+-        macro_f1 = f1_score(y_pred=preds, y_true=labels, average='macro')
+-        print(
+-            f'Weighted F1: {weighted_f1:.4f}, micro F1: {micro_f1:.4f}, macro F1: {macro_f1:.4f}')
+-
+-        if args.output_dir and utils.is_main_process():
+-            with open(os.path.join(args.output_dir, "log.txt"), mode="a", encoding="utf-8") as f:
+-                # last
+-                f.write(f"Evaluation on the test set using best epoch model:\n")
+-                f.write(json.dumps(log_stats) + "\n")
+-                # me: save to log.txt
+-                f.write(f'Final UAR: {uar:.2%}, Final WAR: {war:.2%}\n')
+-                f.write(f'Final Confusion Matrix:\n{conf_mat}\n')
+-                f.write(
+-                    f'Final Class Accuracies: {[f"{i:.2%}" for i in class_acc]}\n')
+-                f.write(
+-                    f'Final Weighted F1: {weighted_f1:.4f}, Final Micro F1: {micro_f1:.4f}, Final Macro F1: {macro_f1:.4f}\n')
+-            # me: save preds and labels
+-            import pandas as pd
+-            # last
+-            df = pd.DataFrame(pred_dict)
+-            df.to_csv(os.path.join(args.output_dir, 'pred.csv'), index=False)
+-    
+-    total_time = time.time() - start_time
+-    total_time_str = str(datetime.timedelta(seconds=int(total_time)))
+-    print('Training time {}'.format(total_time_str))
+-
+-
+-if __name__ == '__main__':
+-    opts, ds_init = get_args()
+-    print(opts.train_label_path, opts.test_label_path, opts.save_ckpt_freq)
+-    opts.port = random.randint(10000, 20000)
+-    opts.nprocs = torch.cuda.device_count()
+-    if opts.output_dir:
+-        Path(opts.output_dir).mkdir(parents=True, exist_ok=True)
+-    # main(opts, ds_init)
+-    opts.nprocs = torch.cuda.device_count()
+-    mp.spawn(main, nprocs=opts.nprocs, args=(opts.nprocs, opts, ds_init))
++import argparse
++import sys
++import os
++# startup_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
++# sys.path.insert(0, startup_dir)
++import datetime
++import numpy as np
++import time
++import torch
++import torch.backends.cudnn as cudnn
++import json
++from functools import partial
++from pathlib import Path
++from collections import OrderedDict
++import random
++from utils.mixup import Mixup
++from timm.models import create_model
++from timm.loss import LabelSmoothingCrossEntropy, SoftTargetCrossEntropy
++from timm.utils import ModelEma
++from utils.optim_factory import create_optimizer, get_parameter_groups, LayerDecayValueAssigner
++import torch.multiprocessing as mp
++
++from datasets import build_dataset
++from engine_for_finetuning import train_one_epoch, validation_one_epoch, final_test, merge
++from utils import NativeScalerWithGradNormCount as NativeScaler
++from utils import  multiple_samples_collate
++import utils
++import utils.loss
++import model_finetuning
++
++from SDL import *
++from landmark import Landmark
++
++def get_args():
++    parser = argparse.ArgumentParser('VideoMAE fine-tuning and evaluation script for video classification', add_help=False)
++    parser.add_argument('--batch_size', default=64, type=int)
++    parser.add_argument('--epochs', default=30, type=int)
++    parser.add_argument('--update_freq', default=1, type=int)
++    parser.add_argument('--save_ckpt_freq', default=1, type=int)
++
++    # Model parameters
++    parser.add_argument('--model', default='vit_base_patch16_224', type=str, metavar='MODEL',
++                        help='Name of model to train')
++    parser.add_argument('--tubelet_size', type=int, default= 2)
++    parser.add_argument('--input_size', default=224, type=int,
++                        help='videos input size')
++
++
++    parser.add_argument('--disable_eval_during_finetuning', action='store_true', default=False)
++    parser.add_argument('--model_ema', action='store_true', default=False)
++    parser.add_argument('--model_ema_decay', type=float, default=0.9999, help='')
++    parser.add_argument('--model_ema_force_cpu', action='store_true', default=False, help='')
++
++    # Optimizer parameters
++    parser.add_argument('--opt', default='adamw', type=str, metavar='OPTIMIZER',
++                        help='Optimizer (default: "adamw"')
++    parser.add_argument('--opt_eps', default=1e-8, type=float, metavar='EPSILON',
++                        help='Optimizer Epsilon (default: 1e-8)')
++    parser.add_argument('--opt_betas', default=None, type=float, nargs='+', metavar='BETA',
++                        help='Optimizer Betas (default: None, use opt default)')
++    parser.add_argument('--clip_grad', type=float, default=None, metavar='NORM',
++                        help='Clip gradient norm (default: None, no clipping)')
++    parser.add_argument('--momentum', type=float, default=0.9, metavar='M',
++                        help='SGD momentum (default: 0.9)')
++    parser.add_argument('--weight_decay', type=float, default=0.05,
++                        help='weight decay (default: 0.05)')
++    parser.add_argument('--weight_decay_end', type=float, default=None, help="""Final value of the
++        weight decay. We use a cosine schedule for WD and using a larger decay by
++        the end of training improves performance for ViTs.""")
++
++    parser.add_argument('--lr', type=float, default=1e-5, metavar='LR',
++                        help='learning rate (default: 1e-5)')
++    parser.add_argument('--layer_decay', type=float, default=1.0)
++
++    parser.add_argument('--warmup_lr', type=float, default=1e-7, metavar='LR',
++                        help='warmup learning rate (default: 1e-6)')
++    parser.add_argument('--min_lr', type=float, default=1e-8, metavar='LR',
++                        help='lower lr bound for cyclic schedulers that hit 0 (1e-5)')
++
++    parser.add_argument('--warmup_epochs', type=int, default=2, metavar='N',
++                        help='epochs to warmup LR, if scheduler supports')
++    parser.add_argument('--warmup_steps', type=int, default=-1, metavar='N',
++                        help='num of steps to warmup LR, will overload warmup_epochs if set > 0')
++
++    # Augmentation parameters
++    parser.add_argument('--color_jitter', type=float, default=0.4, metavar='PCT',
++                        help='Color jitter factor (default: 0.4)')
++    parser.add_argument('--num_sample', type=int, default=2,
++                        help='Repeated_aug (default: 2)')
++    parser.add_argument('--aa', type=str, default='rand-m7-n4-mstd0.5-inc1', metavar='NAME',
++                        help='Use AutoAugment policy. "v0" or "original". " + "(default: rand-m7-n4-mstd0.5-inc1)'),
++    parser.add_argument('--smoothing', type=float, default=0.1,
++                        help='Label smoothing (default: 0.1)')
++    parser.add_argument('--train_interpolation', type=str, default='bicubic',
++                        help='Training interpolation (random, bilinear, bicubic default: "bicubic")')
++    parser.add_argument('--augment', action='store_true', default=True, help='Use data augment')
++    parser.set_defaults(augment=True)
++    
++    # Evaluation parameters
++    parser.add_argument('--crop_pct', type=float, default=None)
++    parser.add_argument('--short_side_size', type=int, default=224)
++    parser.add_argument('--test_num_segment', type=int, default=5)
++    parser.add_argument('--test_num_crop', type=int, default=3)
++    
++    # Random Erase params
++    parser.add_argument('--reprob', type=float, default=0.25, metavar='PCT',
++                        help='Random erase prob (default: 0.25)')
++    parser.add_argument('--remode', type=str, default='pixel',
++                        help='Random erase mode (default: "pixel")')
++    parser.add_argument('--recount', type=int, default=1,
++                        help='Random erase count (default: 1)')
++    parser.add_argument('--resplit', action='store_true', default=False,
++                        help='Do not random erase first (clean) augmentation split')
++
++    # Mixup params
++    parser.add_argument('--mixup', type=float, default=0.8,
++                        help='mixup alpha, mixup enabled if > 0.')
++    parser.add_argument('--cutmix', type=float, default=1.0,
++                        help='cutmix alpha, cutmix enabled if > 0.')
++    parser.add_argument('--cutmix_minmax', type=float, nargs='+', default=None,
++                        help='cutmix min/max ratio, overrides alpha and enables cutmix if set (default: None)')
++    parser.add_argument('--mixup_prob', type=float, default=1.0,
++                        help='Probability of performing mixup or cutmix when either/both is enabled')
++    parser.add_argument('--mixup_switch_prob', type=float, default=0.5,
++                        help='Probability of switching to cutmix when both mixup and cutmix enabled')
++    parser.add_argument('--mixup_mode', type=str, default='batch',
++                        help='How to apply mixup/cutmix params. Per "batch", "pair", or "elem"')
++    parser.add_argument('--ban_mixup', action='store_true', default=False, help='ban mixup')
++    # Finetuning params
++    parser.add_argument('--finetune', default='', help='finetune from checkpoint')
++    parser.add_argument('--model_key', default='model|module', type=str)
++    parser.add_argument('--model_prefix', default='', type=str)
++    parser.add_argument('--init_scale', default=0.001, type=float)
++    parser.add_argument('--use_mean_pooling', action='store_true')
++    parser.set_defaults(use_mean_pooling=True)
++    parser.add_argument('--use_cls', action='store_false', dest='use_mean_pooling')
++
++    # Dataset parameters
++    parser.add_argument('--data_path', default='/path/to/list_kinetics-400', type=str,
++                        help='dataset path')
++    parser.add_argument('--train_label_path', default='/path/to/list_kinetics-400/train.csv', type=str,
++                        help='train label path')
++    parser.add_argument('--test_label_path', default='/path/to/list_kinetics-400/test.csv', type=str,
++                        help='test label path')
++    parser.add_argument('--eval_data_path', default=None, type=str,
++                        help='dataset path for evaluation')
++    parser.add_argument('--nb_classes', default=400, type=int,
++                        help='number of the classification types')
++    parser.add_argument('--imagenet_default_mean_and_std', default=True, action='store_true')
++    parser.add_argument('--num_segments', type=int, default= 1)
++    parser.add_argument('--num_frames', type=int, default= 16)
++    parser.add_argument('--sampling_rate', type=int, default= 1)
++    parser.add_argument('--data_set', default='DFEW', choices=['DFEW', 'FERV39k', 'MAFW'],
++                        type=str, help='dataset')
++    parser.add_argument('--output_dir', default='',
++                        help='path where to save, empty for no saving')
++    parser.add_argument('--log_dir', default=None,
++                        help='path where to tensorboard log')
++    parser.add_argument('--device', default='cuda',
++                        help='device to use for training / testing')
++    parser.add_argument('--seed', default=0, type=int)
++    parser.add_argument('--resume', default='',
++                        help='resume from checkpoint')
++    parser.add_argument('--auto_resume', action='store_true')
++    parser.add_argument('--no_auto_resume', action='store_false', dest='auto_resume')
++    parser.set_defaults(auto_resume=True)
++
++    parser.add_argument('--save_ckpt', action='store_true')
++    parser.add_argument('--no_save_ckpt', action='store_false', dest='save_ckpt')
++    parser.set_defaults(save_ckpt=True)
++
++    parser.add_argument('--start_epoch', default=0, type=int, metavar='N',
++                        help='start epoch')
++    parser.add_argument('--eval', action='store_true',
++                        help='Perform evaluation only')
++    parser.add_argument('--dist_eval', action='store_true', default=False,
++                        help='Enabling distributed evaluation')
++    parser.add_argument('--num_workers', default=4, type=int)
++    parser.add_argument('--pin_mem', action='store_true',
++                        help='Pin CPU memory in DataLoader for more efficient (sometimes) transfer to GPU.')
++    parser.add_argument('--no_pin_mem', action='store_false', dest='pin_mem')
++    parser.set_defaults(pin_mem=True)
++
++    # distributed training parameters
++    parser.add_argument('--world_size', default=1, type=int,
++                        help='number of distributed processes')
++    parser.add_argument('--local_rank', default=-1, type=int)
++    parser.add_argument('--dist_on_itp', action='store_true')
++    parser.add_argument('--dist_url', default='env://',
++                        help='url used to set up distributed training')
++
++    parser.add_argument('--enable_deepspeed', action='store_true', default=False)
++
++
++    parser.add_argument('--val_metric', type=str, default='acc1', choices=['acc1', 'acc5', 'war', 'uar', 'weighted_f1', 'micro_f1', 'macro_f1'],
++                        help='validation metric for saving best ckpt')
++    parser.add_argument('--depth', default=None, type=int,
++                        help='specify model depth, NOTE: only works when no_depth model is used!')
++
++    parser.add_argument('--save_feature', action='store_true', default=False)
++
++    parser.add_argument('--K', type=int, default=2, help='TopK Class Sample')
++    parser.add_argument('--qs', type=int, default=16, help='quene size')
++    parser.add_argument('--sdl', action='store_true', default=False, help='SDL loss')
++    parser.add_argument('--sdl_update_freq', type=int, default=50, help='SDL update frequency')
++    parser.add_argument('--backbone', type=str, default='MobileFaceNet', help='Facial landmark detector backbone')
++    parser.add_argument('--use_bds', action='store_true',
++                        default=False, help='Enable ImbalancedDatasetSampler')
++    parser.add_argument('--fix_lgp', action='store_true',
++                        default=False, help='Fix landmark guided prompter')
++    parser.add_argument('--drop_head', action='store_true',
++                        default=False, help='Drop head Feature')
++    parser.add_argument('--scale_factor', type=float,
++                        default=0.25, help='Adapter scale factor')
++    parser.add_argument('--dropout_ratio', type=float,
++                        default=0.5, help='I3D head Droupt')
++    
++    known_args, _ = parser.parse_known_args()
++
++    if known_args.enable_deepspeed:
++        try:
++            import deepspeed
++            from deepspeed import DeepSpeedConfig
++            parser = deepspeed.add_config_arguments(parser)
++            ds_init = deepspeed.initialize
++        except:
++            print("Please 'pip install deepspeed'")
++            exit(0)
++    else:
++        ds_init = None
++    
++    return parser.parse_args(), ds_init
++
++
++def main(local_rank, nprocs, args, ds_init):
++    args.local_rank = local_rank
++    args.world_size = nprocs
++    utils.init_distributed_mode(args)
++    print("init !")
++    if ds_init is not None:
++        utils.create_ds_config(args)
++
++    print(args)
++
++    device = torch.device(args.device)
++
++    # fix the seed for reproducibility
++    seed = args.seed + utils.get_rank()
++    torch.manual_seed(seed)
++    np.random.seed(seed)
++    # random.seed(seed)
++
++    cudnn.benchmark = True
++
++    dataset_train, args.nb_classes = build_dataset(is_train=True, test_mode=False, args=args)
++    if args.disable_eval_during_finetuning:
++        dataset_val = None
++    else:
++        dataset_val, _ = build_dataset(is_train=False, test_mode=False, args=args)
++    dataset_test, _ = build_dataset(is_train=False, test_mode=True, args=args)
++    
++
++    num_tasks = utils.get_world_size()
++    global_rank = utils.get_rank()
++    
++    sampler_train = None
++    if args.use_bds:
++        sampler_train = utils.ImbalancedDatasetSampler(dataset_train)
++        sampler_train = utils.DistributedSamplerWrapper(sampler_train, num_replicas=num_tasks, rank=global_rank, shuffle=True)
++
++    else:    
++        sampler_train = torch.utils.data.DistributedSampler(
++            dataset_train, num_replicas=num_tasks, rank=global_rank, shuffle=True
++        )
++    print("Sampler_train = %s" % str(sampler_train))
++    if args.dist_eval:
++        if len(dataset_val) % num_tasks != 0:
++            print('Warning: Enabling distributed evaluation with an eval dataset not divisible by process number. '
++                    'This will slightly alter validation results as extra duplicate entries are added to achieve '
++                    'equal num of samples per-process.')
++        sampler_val = torch.utils.data.DistributedSampler(
++            dataset_val, num_replicas=num_tasks, rank=global_rank, shuffle=False)
++        sampler_test = torch.utils.data.DistributedSampler(
++            dataset_test, num_replicas=num_tasks, rank=global_rank, shuffle=False)
++    else:
++        sampler_val = torch.utils.data.SequentialSampler(dataset_val)
++        sampler_test = torch.utils.data.DistributedSampler(
++            dataset_test, num_replicas=num_tasks, rank=global_rank, shuffle=False)
++
++    if global_rank == 0 and args.log_dir is not None:
++        os.makedirs(args.log_dir, exist_ok=True)
++        log_writer = utils.TensorboardLogger(log_dir=args.log_dir)
++    else:
++        log_writer = None
++
++    if args.num_sample > 1:
++        collate_func = partial(multiple_samples_collate, fold=False)
++    else:
++        collate_func = None
++
++    data_loader_train = torch.utils.data.DataLoader(
++        dataset_train, sampler=sampler_train,
++        batch_size=args.batch_size,
++        num_workers=args.num_workers,
++        pin_memory=args.pin_mem,
++        drop_last=True,
++        collate_fn=collate_func,
++    )
++
++    if dataset_val is not None:
++        data_loader_val = torch.utils.data.DataLoader(
++            dataset_val, sampler=sampler_val,
++            batch_size=int(1.5 * args.batch_size),
++            num_workers=args.num_workers,
++            pin_memory=args.pin_mem,
++            drop_last=False
++        )
++    else:
++        data_loader_val = None
++
++    if dataset_test is not None:
++        data_loader_test = torch.utils.data.DataLoader(
++            dataset_test, sampler=sampler_test,
++            batch_size=args.batch_size,
++            num_workers=args.num_workers,
++            pin_memory=args.pin_mem,
++            drop_last=False
++        )
++    else:
++        data_loader_test = None
++
++    mixup_fn = None
++    mixup_active = args.mixup > 0 or args.cutmix > 0. or args.cutmix_minmax is not None
++    if mixup_active:
++        print("Mixup is activated!")
++        mixup_fn = Mixup(
++            mixup_alpha=args.mixup, cutmix_alpha=args.cutmix, cutmix_minmax=args.cutmix_minmax,
++            prob=args.mixup_prob, switch_prob=args.mixup_switch_prob, mode=args.mixup_mode,
++            label_smoothing=args.smoothing, num_classes=args.nb_classes)
++
++    if 'no_depth' in args.model and args.depth is not None:
++        print(f"==> Note: use custom model depth={args.depth}!")
++        model = create_model(
++            args.model,
++            pretrained=args.finetune,
++            num_classes=args.nb_classes,
++            adapter_scale=args.scale_factor,
++            num_frames=args.num_frames * args.num_segments,
++            in_chans_l=128 if args.backbone != 'MobileNet' else 96
++        )
++    else:
++        in_chans_l=128 if not args.backbone.startswith('MobileNet') else 96
++        if args.backbone=='MobileNetV2_56':
++            in_chans_l=24
++        model = create_model(
++            args.model,
++            pretrained=args.finetune,
++            num_classes=args.nb_classes,
++            adapter_scale=args.scale_factor,
++            head_dropout_ratio=args.dropout_ratio,
++            num_frames=args.num_frames * args.num_segments,
++            in_chans_l=in_chans_l
++        )
++    
++
++    sdl=None
++    if args.sdl:
++        sdl = SDL(args.nb_classes, k=args.K, size=args.qs).to(device)
++    else:
++        print(f'SDL: {args.sdl}, do not use sdl loss')
++        
++    model2 = Landmark(args.backbone)
++    patch_size = model.patch_embed.patch_size
++    print("Patch size = %s" % str(patch_size))
++    print(f'Modified {args.model} classifier: {model.get_classifier()}')
++    ## freeze some parameters
++    for name, param in model.named_parameters():
++        if 'temporal_embedding' not in name and 'temporal_attn' not in name and 'cls_token_t' not in name and 'ln_post' not in name and 'cls_head' not in name and 'Adapter' not in name and 'head' not in name and 'prompt' not in name:
++            param.requires_grad = False
++        if args.fix_lgp and 'prompt' in name and 'Adapter' not in name: 
++            param.requires_grad = False
++           
++    # for name, param in model.named_parameters():
++    #     print('{}: {}'.format(name, param.requires_grad))
++
++    args.window_size = (args.num_frames // 2, args.input_size // patch_size[0], args.input_size // patch_size[1])
++    args.patch_size = patch_size
++
++
++    model.to(device)
++    model2.to(device)
++    model2.eval()
++    
++    model_ema = None
++    if args.model_ema:
++        model_ema = ModelEma(
++            model,
++            decay=args.model_ema_decay,
++            device='cpu' if args.model_ema_force_cpu else '',
++            resume='')
++        print("Using EMA with decay = %.8f" % args.model_ema_decay)
++
++    model_without_ddp = model
++    n_parameters = sum(p.numel() for p in model.parameters() if p.requires_grad)
++
++    # print("Model = %s" % str(model_without_ddp))
++    print('number of params:', n_parameters)
++    num_param = sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6
++    num_total_param = sum(p.numel() for p in model.parameters()) / 1e6
++    print('Number of total parameters: {} M, tunable parameters: {} M'.format(num_total_param, num_param))
++    
++    total_batch_size = args.batch_size * args.update_freq * utils.get_world_size()
++    num_training_steps_per_epoch = len(dataset_train) // total_batch_size
++
++    args.lr = args.lr * total_batch_size / 8
++    args.min_lr = args.min_lr * total_batch_size / 256
++    args.warmup_lr = args.warmup_lr * total_batch_size / 256
++    print("LR = %.8f" % args.lr)
++    print("Batch size = %d" % total_batch_size)
++    print("Update frequent = %d" % args.update_freq)
++    print("Number of training examples = %d" % len(dataset_train))
++    print("Number of training training per epoch = %d" % num_training_steps_per_epoch)
++
++    
++    if args.layer_decay < 1.0:
++        num_layers = model_without_ddp.get_num_layers()
++        assigner = LayerDecayValueAssigner(list(args.layer_decay ** (num_layers + 1 - i) for i in range(num_layers + 2)))
++    else:
++        assigner = None
++        
++    
++    if assigner is not None:
++        print("Assigned values = %s" % str(assigner.values))
++
++    skip_weight_decay_list = model.no_weight_decay()
++    print("Skip weight decay list: ", skip_weight_decay_list)
++
++    if args.enable_deepspeed:
++        loss_scaler = None
++        optimizer_params = get_parameter_groups(
++            model, args.weight_decay, skip_weight_decay_list,
++            assigner.get_layer_id if assigner is not None else None,
++            assigner.get_scale if assigner is not None else None)
++        model, optimizer, _, _ = ds_init(
++            args=args, model=model, model_parameters=optimizer_params, dist_init_required=not args.distributed,
++        )
++
++        print("model.gradient_accumulation_steps() = %d" % model.gradient_accumulation_steps())
++        assert model.gradient_accumulation_steps() == args.update_freq
++    else:
++        if args.distributed:
++            model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[args.gpu], find_unused_parameters=True)
++            model_without_ddp = model.module
++
++        optimizer = create_optimizer(
++            args, model_without_ddp, skip_list=skip_weight_decay_list,
++            get_num_layer=assigner.get_layer_id if assigner is not None else None, 
++            get_layer_scale=assigner.get_scale if assigner is not None else None)
++        loss_scaler = NativeScaler()
++
++    print("Use step level LR scheduler!")
++    lr_schedule_values = utils.cosine_scheduler(
++        args.lr, args.min_lr, args.epochs, num_training_steps_per_epoch,
++        warmup_epochs=args.warmup_epochs, warmup_steps=args.warmup_steps,
++    )
++    if args.weight_decay_end is None:
++        args.weight_decay_end = args.weight_decay
++    wd_schedule_values = utils.cosine_scheduler(
++        args.weight_decay, args.weight_decay_end, args.epochs, num_training_steps_per_epoch)
++    print("Max WD = %.7f, Min WD = %.7f" % (max(wd_schedule_values), min(wd_schedule_values)))
++    if mixup_fn is not None and not args.ban_mixup:
++        # smoothing is handled with mixup label transform
++        criterion = SoftTargetCrossEntropy()
++    elif args.smoothing > 0.:
++        mixup_fn=None
++        criterion = LabelSmoothingCrossEntropy(smoothing=args.smoothing)
++    else:
++        mixup_fn=None
++        criterion = torch.nn.CrossEntropyLoss()
++    print(mixup_fn, args.ban_mixup)
++    print("criterion = %s" % str(criterion))
++    
++    sdl_loss_fn=None
++    if args.sdl:
++        sdl_loss_fn = utils.loss.BCEWithLogitsLoss()
++        print("sdl_loss_fn = %s" % str(sdl_loss_fn))
++    
++    criterion = {
++        'criterion':criterion,
++        'sdl_loss_fn':sdl_loss_fn
++    }    
++        
++    utils.auto_load_model(
++        args=args, model=model, model_without_ddp=model_without_ddp,
++        optimizer=optimizer, loss_scaler=loss_scaler, model_ema=model_ema)
++
++    if args.eval:
++        # test_stats = validation_one_epoch(data_loader_val, model, model2, device)
++        preds_file = os.path.join(args.output_dir, str(global_rank) + '.txt')
++        test_stats = final_test(data_loader_test, model, model2, device, preds_file, save_feature=args.save_feature)
++        torch.distributed.barrier()
++        if global_rank == 0:
++            print("Start merging results...")
++            final_top1 ,final_top5, pred_dict = merge(args.output_dir, num_tasks, args)
++            print(f"Accuracy of the network on the {len(dataset_test)} test videos: Top-1: {final_top1:.2f}%, Top-5: {final_top5:.2f}%")
++            log_stats = {'Final Top-1': final_top1,
++                        'Final Top-5': final_top5}
++            # me: more metrics
++            from sklearn.metrics import confusion_matrix, f1_score
++            preds, labels = pred_dict['pred'], pred_dict['label']
++            print(f'Total test samples: {len(preds)}')
++            conf_mat = confusion_matrix(y_pred=preds, y_true=labels)
++            print(f'Confusion Matrix:\n{conf_mat}')
++            class_acc = conf_mat.diagonal() / conf_mat.sum(axis=1)
++            print(f"Class Accuracies: {[f'{i:.2%}' for i in class_acc]}")
++            uar = np.mean(class_acc)
++            war = conf_mat.trace() / conf_mat.sum()
++            print(f'UAR: {uar:.2%}, WAR: {war:.2%}')
++            weighted_f1 = f1_score(y_pred=preds, y_true=labels, average='weighted')
++            micro_f1 = f1_score(y_pred=preds, y_true=labels, average='micro')
++            macro_f1 = f1_score(y_pred=preds, y_true=labels, average='macro')
++            print(f'Weighted F1: {weighted_f1:.4f}, micro F1: {micro_f1:.4f}, macro F1: {macro_f1:.4f}')
++
++            if args.output_dir and utils.is_main_process():
++                with open(os.path.join(args.output_dir, "log.txt"), mode="a", encoding="utf-8") as f:
++                    f.write(json.dumps(log_stats) + "\n")
++                    f.write(f'Final UAR: {uar:.2%}, Final WAR: {war:.2%}\n')
++                    f.write(f'Final Confusion Matrix:\n{conf_mat}\n')
++                    f.write(f'Final Class Accuracies: {[f"{i:.2%}" for i in class_acc]}\n')
++                    f.write(f'Final Weighted F1: {weighted_f1:.4f}, Final Micro F1: {micro_f1:.4f}, Final Macro F1: {macro_f1:.4f}\n')
++
++                import pandas as pd
++                df = pd.DataFrame(pred_dict)
++                df.to_csv(os.path.join(args.output_dir, 'pred.csv'), index=False)
++
++        exit(0)
++        
++    print(f"Start training for {args.epochs} epochs")
++    start_time = time.time()
++    best_metric = -1e8 if args.val_metric not in ['loss'] else 1e8
++    best_epoch = None
++    # restore best metric from log.txt on resume, so checkpoint-best.pth is not overwritten by a worse epoch
++    log_path = os.path.join(args.output_dir, "log.txt")
++    if args.start_epoch > 0 and os.path.exists(log_path):
++        with open(log_path, encoding="utf-8") as f:
++            for line in f:
++                try:
++                    stats = json.loads(line)
++                except ValueError:
++                    continue
++                key = 'val_' + args.val_metric
++                if isinstance(stats, dict) and key in stats and stats.get('epoch', -1) < args.start_epoch and \
++                        ((args.val_metric not in ['loss'] and stats[key] > best_metric) or
++                         (args.val_metric in ['loss'] and stats[key] < best_metric)):
++                    best_metric, best_epoch = stats[key], stats['epoch']
++        print(f"Restored best '{args.val_metric}' from log.txt: {best_metric} (epoch={best_epoch})")
++    for epoch in range(args.start_epoch, args.epochs):
++        if args.distributed:
++            data_loader_train.sampler.set_epoch(epoch)
++        if log_writer is not None:
++            log_writer.set_step(epoch * num_training_steps_per_epoch * args.update_freq)
++        train_stats = train_one_epoch(
++            model, model2, sdl, criterion, data_loader_train, optimizer,
++            device, epoch, loss_scaler, args.clip_grad, model_ema, mixup_fn,
++            log_writer=log_writer, start_steps=epoch * num_training_steps_per_epoch,
++            lr_schedule_values=lr_schedule_values, wd_schedule_values=wd_schedule_values,
++            num_training_steps_per_epoch=num_training_steps_per_epoch, update_freq=args.update_freq,sdl_update_freq=args.sdl_update_freq
++        )
++        if args.output_dir and args.save_ckpt:
++            utils.save_model(
++                args=args, model=model, model_without_ddp=model_without_ddp, optimizer=optimizer,
++                loss_scaler=loss_scaler, epoch=epoch, model_ema=model_ema)
++        if data_loader_val is not None:
++            test_stats = validation_one_epoch(data_loader_val, model, model2, device)
++            print(f"Accuracy of the network on the {len(dataset_val)} val videos: {test_stats['acc1']:.1f}%")
++            if (args.val_metric not in ['loss'] and best_metric < test_stats[args.val_metric]) or \
++                (args.val_metric in ['loss'] and best_metric > test_stats[args.val_metric]):
++                best_metric = test_stats[args.val_metric]
++                best_epoch = epoch
++                if args.output_dir and args.save_ckpt:
++                    utils.save_model(
++                        args=args, model=model, model_without_ddp=model_without_ddp, optimizer=optimizer,
++                        loss_scaler=loss_scaler, epoch=epoch, model_ema=model_ema, is_best=True)
++
++            print(f"Best '{args.val_metric.upper()}': {best_metric:.4f}% (epoch={best_epoch})")
++            if log_writer is not None:
++                log_writer.update(val_acc1=test_stats['acc1'], head="perf", step=epoch)
++                log_writer.update(val_acc5=test_stats['acc5'], head="perf", step=epoch)
++                log_writer.update(val_loss=test_stats['loss'], head="perf", step=epoch)
++
++            log_stats = {**{f'train_{k}': v for k, v in train_stats.items()},
++                         **{f'val_{k}': v for k, v in test_stats.items()},
++                         'epoch': epoch,
++                         'n_parameters': n_parameters}
++        else:
++            log_stats = {**{f'train_{k}': v for k, v in train_stats.items()},
++                         'epoch': epoch,
++                         'n_parameters': n_parameters}
++        if args.output_dir and utils.is_main_process():
++            if log_writer is not None:
++                log_writer.flush()
++            with open(os.path.join(args.output_dir, "log.txt"), mode="a", encoding="utf-8") as f:
++                f.write(json.dumps(log_stats) + "\n")
++        remain_time = (time.time() - start_time)/(epoch - args.start_epoch + 1) * (args.epochs - epoch - 1)
++        remain_time_str = str(datetime.timedelta(seconds=int(remain_time)))
++        print(f"Remain time: {remain_time_str}")
++
++    preds_file = os.path.join(args.output_dir, str(global_rank) + '.txt')
++    test_stats = final_test(data_loader_test, model, model2, device, preds_file, save_feature=args.save_feature)
++
++    torch.distributed.barrier()
++
++    if global_rank == 0:
++        print("Start merging results...")
++        # me: original merge
++        final_top1, final_top5, pred_dict = merge(args.output_dir, num_tasks, args)
++        print(f"Accuracy of the network on the {len(dataset_test)} test videos using last epoch model: Top-1: {final_top1:.2f}%, Top-5: {final_top5:.2f}%")
++        log_stats = {'Final Top-1 (last epoch)': final_top1,
++                     'Final Top-5 (last epoch)': final_top5}
++        # me: more metrics
++        from sklearn.metrics import confusion_matrix, f1_score
++        preds, labels = pred_dict['pred'], pred_dict['label']
++        print(f'Total test samples: {len(preds)}')
++        conf_mat = confusion_matrix(y_pred=preds, y_true=labels)
++        print(f'Confusion Matrix:\n{conf_mat}')
++        class_acc = conf_mat.diagonal() / conf_mat.sum(axis=1)
++        print(f"Class Accuracies: {[f'{i:.2%}' for i in class_acc]}")
++        uar = np.mean(class_acc)
++        war = conf_mat.trace() / conf_mat.sum()
++        print(f'UAR: {uar:.2%}, WAR: {war:.2%}')
++        weighted_f1 = f1_score(y_pred=preds, y_true=labels, average='weighted')
++        micro_f1 = f1_score(y_pred=preds, y_true=labels, average='micro')
++        macro_f1 = f1_score(y_pred=preds, y_true=labels, average='macro')
++        print(f'Weighted F1: {weighted_f1:.4f}, micro F1: {micro_f1:.4f}, macro F1: {macro_f1:.4f}')
++
++        if args.output_dir and utils.is_main_process():
++            with open(os.path.join(args.output_dir, "log.txt"), mode="a", encoding="utf-8") as f:
++                # last
++                f.write(f"Evaluation on the test set using last epoch model:\n")
++                f.write(json.dumps(log_stats) + "\n")
++                # me: save to log.txt
++                f.write(f'Final UAR: {uar:.2%}, Final WAR: {war:.2%}\n')
++                f.write(f'Final Confusion Matrix:\n{conf_mat}\n')
++                f.write(f'Final Class Accuracies: {[f"{i:.2%}" for i in class_acc]}\n')
++                f.write(f'Final Weighted F1: {weighted_f1:.4f}, Final Micro F1: {micro_f1:.4f}, Final Macro F1: {macro_f1:.4f}\n')
++            # me: save preds and labels
++            import pandas as pd
++            # last
++            df = pd.DataFrame(pred_dict)
++            df.to_csv(os.path.join(args.output_dir, 'pred.csv'), index=False)
++
++    print('Final test on the best epoch model')
++    checkpoint = torch.load(os.path.join(args.output_dir, 'checkpoint-best.pth'), map_location='cpu')
++    model_without_ddp.load_state_dict(checkpoint['model'])
++    
++    preds_file = os.path.join(args.output_dir, str(global_rank) + '.txt')
++    test_stats = final_test(data_loader_test, model, model2,
++                            device, preds_file, save_feature=args.save_feature)
++
++    torch.distributed.barrier()
++
++    if global_rank == 0:
++        print("Start merging results...")
++        # me: original merge
++        final_top1, final_top5, pred_dict = merge(
++            args.output_dir, num_tasks, args)
++        print(
++            f"Accuracy of the network on the {len(dataset_test)} test videos using best epoch model: Top-1: {final_top1:.2f}%, Top-5: {final_top5:.2f}%")
++        log_stats = {'Final Top-1 (best epoch)': final_top1,
++                     'Final Top-5 (best epoch)': final_top5}
++        # me: more metrics
++        from sklearn.metrics import confusion_matrix, f1_score
++        preds, labels = pred_dict['pred'], pred_dict['label']
++        print(f'Total test samples: {len(preds)}')
++        conf_mat = confusion_matrix(y_pred=preds, y_true=labels)
++        print(f'Confusion Matrix:\n{conf_mat}')
++        class_acc = conf_mat.diagonal() / conf_mat.sum(axis=1)
++        print(f"Class Accuracies: {[f'{i:.2%}' for i in class_acc]}")
++        uar = np.mean(class_acc)
++        war = conf_mat.trace() / conf_mat.sum()
++        print(f'UAR: {uar:.2%}, WAR: {war:.2%}')
++        weighted_f1 = f1_score(y_pred=preds, y_true=labels, average='weighted')
++        micro_f1 = f1_score(y_pred=preds, y_true=labels, average='micro')
++        macro_f1 = f1_score(y_pred=preds, y_true=labels, average='macro')
++        print(
++            f'Weighted F1: {weighted_f1:.4f}, micro F1: {micro_f1:.4f}, macro F1: {macro_f1:.4f}')
++
++        if args.output_dir and utils.is_main_process():
++            with open(os.path.join(args.output_dir, "log.txt"), mode="a", encoding="utf-8") as f:
++                # last
++                f.write(f"Evaluation on the test set using best epoch model:\n")
++                f.write(json.dumps(log_stats) + "\n")
++                # me: save to log.txt
++                f.write(f'Final UAR: {uar:.2%}, Final WAR: {war:.2%}\n')
++                f.write(f'Final Confusion Matrix:\n{conf_mat}\n')
++                f.write(
++                    f'Final Class Accuracies: {[f"{i:.2%}" for i in class_acc]}\n')
++                f.write(
++                    f'Final Weighted F1: {weighted_f1:.4f}, Final Micro F1: {micro_f1:.4f}, Final Macro F1: {macro_f1:.4f}\n')
++            # me: save preds and labels
++            import pandas as pd
++            # last
++            df = pd.DataFrame(pred_dict)
++            df.to_csv(os.path.join(args.output_dir, 'pred.csv'), index=False)
++    
++    total_time = time.time() - start_time
++    total_time_str = str(datetime.timedelta(seconds=int(total_time)))
++    print('Training time {}'.format(total_time_str))
++
++
++if __name__ == '__main__':
++    opts, ds_init = get_args()
++    print(opts.train_label_path, opts.test_label_path, opts.save_ckpt_freq)
++    opts.port = random.randint(10000, 20000)
++    opts.nprocs = torch.cuda.device_count()
++    if opts.output_dir:
++        Path(opts.output_dir).mkdir(parents=True, exist_ok=True)
++    # main(opts, ds_init)
++    opts.nprocs = torch.cuda.device_count()
++    mp.spawn(main, nprocs=opts.nprocs, args=(opts.nprocs, opts, ds_init))
+diff --git a/scripts/ft_dfew.sh b/scripts/ft_dfew.sh
+index d3f764b..6be23e8 100755
+--- a/scripts/ft_dfew.sh
++++ b/scripts/ft_dfew.sh
+@@ -1,5 +1,3 @@
+-# pip install tensorboardX scikit-learn  einops  timm==0.6.12 opencv-python pandas matplotlib -i https://pypi.tuna.tsinghua.edu.cn/simple
+-
+ server=164
+ pretrain_dataset='affectnet7'
+ pretrain_server=3090
+@@ -11,12 +9,20 @@ sr=1
+ model="affectnet_pretrain"
+ model_dir="${model}_server${pretrain_server}"
+ 
++set -eo pipefail
++source "$(dirname "$0")/../venv/bin/activate"
++export PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:128
+ 
+ lr=1e-5
+ epochs=100
+ 
+-BATCH_SIZE=8
+-device=0,1 
++# per-GPU batch; effective batch = (#GPUs in device) * BATCH_SIZE * UPDATE_FREQ
++BATCH_SIZE=4
++UPDATE_FREQ=2
++device=0
++
++# clips come from the outside dataset via the symlink data/DFEW/Clip -> ~/datasets/DFEW/Clip
++DATA_PATH="data/DFEW/Clip/clip_224x224"
+ 
+ splits=(1 2 3 4 5)
+ for ckpt in "${ckpts[@]}";
+@@ -26,19 +32,18 @@ do
+     tag="${nf}#affectnet_pretrain"
+ 
+     OUTPUT_DIR="./saved/model/finetuning/${finetune_dataset}/${pretrain_dataset}/${ckpt}/split0${split}_eval_lr_${lr}_epoch_${epochs}_${augment}Augment_size${input_size}_sr${sr}#tag${tag}"
+-    if [ ! -d "$OUTPUT_DIR" ]; then
+-    mkdir -p $OUTPUT_DIR
++    if [ -f "$OUTPUT_DIR/DONE" ]; then
++        echo "split ${split} already finished, skipping"
++        continue
+     fi
+-    cp "$(basename "$0")" $OUTPUT_DIR/
+-    # path to split files (train.csv/val.csv/test.csv)
+-    DATA_PATH="data/DFEW/Clip/clip_224x224_16f" 
++    mkdir -p "$OUTPUT_DIR"
++    cp "$(realpath -- "$0")" "$OUTPUT_DIR/"
+     TRAIN_LABEL="data/DFEW/EmoLabel_DataSplit/train(single-labeled)/train_set_${split}.csv"
+     TEST_LABEL="data/DFEW/EmoLabel_DataSplit/test(single-labeled)/test_set_${split}.csv"
+-    
++
+     MODEL_PATH="${ckpt}"
+-    echo $OUTPUT_DIR $MODEL_PATH
+-    # batch_size can be adjusted according to number of GPUs
+-    CUDA_VISIBLE_DEVICES=$device python  \
++    echo "===== $(date) | split ${split} | data ${DATA_PATH} | batch ${BATCH_SIZE}x${UPDATE_FREQ} | gpu ${device} =====" | tee -a "${OUTPUT_DIR}/nohup.out"
++    CUDA_VISIBLE_DEVICES=$device python -u \
+         run_class_finetuning.py \
+         --model s2d_base_patch16_224 \
+         --data_set DFEW \
+@@ -50,6 +55,7 @@ do
+         --log_dir ${OUTPUT_DIR} \
+         --output_dir ${OUTPUT_DIR} \
+         --batch_size ${BATCH_SIZE} \
++        --update_freq ${UPDATE_FREQ} \
+         --num_sample 1 \
+         --input_size ${input_size} \
+         --short_side_size ${input_size} \
+@@ -68,7 +74,8 @@ do
+         --K 2 \
+         --qs 16 \
+         --sdl_update_freq 40 \
+-        >>${OUTPUT_DIR}/nohup.out 2>&1
++        2>&1 | tee -a "${OUTPUT_DIR}/nohup.out"
++    touch "$OUTPUT_DIR/DONE"
+ done
+ done
+ echo 'done!'
+diff --git a/utils/__init__.py b/utils/__init__.py
+index 639a111..22b53ce 100755
+--- a/utils/__init__.py
++++ b/utils/__init__.py
+@@ -1,745 +1,745 @@
+-import io
+-import os
+-import math
+-import time
+-import json
+-from collections import defaultdict, deque
+-import datetime
+-import numpy as np
+-from timm.utils import get_state_dict
+-from torch.utils.data._utils.collate import default_collate
+-from pathlib import Path
+-import subprocess
+-import torch
+-import pandas as pd
+-from typing import Callable
+-import torchvision
+-import torch.distributed as dist
+-try:
+-    from torch._six import inf
+-except:
+-    from torch import inf
+-import random
+-import math
+-from operator import itemgetter
+-from typing import Iterator, List, Optional
+-from torch.utils.data import Dataset, Sampler, DistributedSampler
+-
+-
+-from tensorboardX import SummaryWriter
+-
+-
+-class SmoothedValue(object):
+-    """Track a series of values and provide access to smoothed values over a
+-    window or the global series average.
+-    """
+-
+-    def __init__(self, window_size=20, fmt=None):
+-        if fmt is None:
+-            fmt = "{median:.4f} ({global_avg:.4f})"
+-        self.deque = deque(maxlen=window_size)
+-        self.total = 0.0
+-        self.count = 0
+-        self.fmt = fmt
+-
+-    def update(self, value, n=1):
+-        self.deque.append(value)
+-        self.count += n
+-        self.total += value * n
+-
+-    def synchronize_between_processes(self):
+-        """
+-        Warning: does not synchronize the deque!
+-        """
+-        if not is_dist_avail_and_initialized():
+-            return
+-        t = torch.tensor([self.count, self.total], dtype=torch.float64, device='cuda')
+-        dist.barrier()
+-        dist.all_reduce(t)
+-        t = t.tolist()
+-        self.count = int(t[0])
+-        self.total = t[1]
+-
+-    @property
+-    def median(self):
+-        d = torch.tensor(list(self.deque))
+-        return d.median().item()
+-
+-    @property
+-    def avg(self):
+-        d = torch.tensor(list(self.deque), dtype=torch.float32)
+-        return d.mean().item()
+-
+-    @property
+-    def global_avg(self):
+-        return self.total / self.count
+-
+-    @property
+-    def max(self):
+-        return max(self.deque)
+-
+-    @property
+-    def value(self):
+-        return self.deque[-1]
+-
+-    def __str__(self):
+-        return self.fmt.format(
+-            median=self.median,
+-            avg=self.avg,
+-            global_avg=self.global_avg,
+-            max=self.max,
+-            value=self.value)
+-
+-
+-class MetricLogger(object):
+-    def __init__(self, delimiter="\t"):
+-        self.meters = defaultdict(SmoothedValue)
+-        self.delimiter = delimiter
+-
+-    def update(self, **kwargs):
+-        for k, v in kwargs.items():
+-            if v is None:
+-                continue
+-            if isinstance(v, torch.Tensor):
+-                v = v.item()
+-            assert isinstance(v, (float, int))
+-            self.meters[k].update(v)
+-
+-    def __getattr__(self, attr):
+-        if attr in self.meters:
+-            return self.meters[attr]
+-        if attr in self.__dict__:
+-            return self.__dict__[attr]
+-        raise AttributeError("'{}' object has no attribute '{}'".format(
+-            type(self).__name__, attr))
+-
+-    def __str__(self):
+-        loss_str = []
+-        for name, meter in self.meters.items():
+-            loss_str.append(
+-                "{}: {}".format(name, str(meter))
+-            )
+-        return self.delimiter.join(loss_str)
+-
+-    def synchronize_between_processes(self):
+-        for meter in self.meters.values():
+-            meter.synchronize_between_processes()
+-
+-    def add_meter(self, name, meter):
+-        self.meters[name] = meter
+-
+-    def log_every(self, iterable, print_freq, header=None):
+-        i = 0
+-        if not header:
+-            header = ''
+-        start_time = time.time()
+-        end = time.time()
+-        iter_time = SmoothedValue(fmt='{avg:.4f}')
+-        data_time = SmoothedValue(fmt='{avg:.4f}')
+-        space_fmt = ':' + str(len(str(len(iterable)))) + 'd'
+-        log_msg = [
+-            header,
+-            '[{0' + space_fmt + '}/{1}]',
+-            'eta: {eta}',
+-            '{meters}',
+-            'time: {time}',
+-            'data: {data}'
+-        ]
+-        if torch.cuda.is_available():
+-            log_msg.append('max mem: {memory:.0f}')
+-        log_msg = self.delimiter.join(log_msg)
+-        MB = 1024.0 * 1024.0
+-        for obj in iterable:
+-            data_time.update(time.time() - end)
+-            yield obj
+-            iter_time.update(time.time() - end)
+-            if i % print_freq == 0 or i == len(iterable) - 1:
+-                eta_seconds = iter_time.global_avg * (len(iterable) - i)
+-                eta_string = str(datetime.timedelta(seconds=int(eta_seconds)))
+-                if torch.cuda.is_available():
+-                    print(log_msg.format(
+-                        i, len(iterable), eta=eta_string,
+-                        meters=str(self),
+-                        time=str(iter_time), data=str(data_time),
+-                        memory=torch.cuda.max_memory_allocated() / MB))
+-                else:
+-                    print(log_msg.format(
+-                        i, len(iterable), eta=eta_string,
+-                        meters=str(self),
+-                        time=str(iter_time), data=str(data_time)))
+-            i += 1
+-            end = time.time()
+-        total_time = time.time() - start_time
+-        total_time_str = str(datetime.timedelta(seconds=int(total_time)))
+-        print('{} Total time: {} ({:.4f} s / it)'.format(
+-            header, total_time_str, total_time / len(iterable)))
+-
+-
+-class TensorboardLogger(object):
+-    def __init__(self, log_dir):
+-        self.writer = SummaryWriter(logdir=log_dir)
+-        self.step = 0
+-
+-    def set_step(self, step=None):
+-        if step is not None:
+-            self.step = step
+-        else:
+-            self.step += 1
+-
+-    def update(self, head='scalar', step=None, **kwargs):
+-        for k, v in kwargs.items():
+-            if v is None:
+-                continue
+-            if isinstance(v, torch.Tensor):
+-                v = v.item()
+-            assert isinstance(v, (float, int))
+-            self.writer.add_scalar(head + "/" + k, v, self.step if step is None else step)
+-
+-    def flush(self):
+-        self.writer.flush()
+-
+-def seed_worker(worker_id):
+-    worker_seed = torch.initial_seed() % 2**32
+-    np.random.seed(worker_seed)
+-    random.seed(worker_seed)
+-    
+-def _load_checkpoint_for_ema(model_ema, checkpoint):
+-    """
+-    Workaround for ModelEma._load_checkpoint to accept an already-loaded object
+-    """
+-    mem_file = io.BytesIO()
+-    torch.save(checkpoint, mem_file)
+-    mem_file.seek(0)
+-    model_ema._load_checkpoint(mem_file)
+-
+-
+-def setup_for_distributed(is_master):
+-    """
+-    This function disables printing when not in master process
+-    """
+-    import builtins as __builtin__
+-    builtin_print = __builtin__.print
+-
+-    def print(*args, **kwargs):
+-        force = kwargs.pop('force', False)
+-        if is_master or force:
+-            builtin_print(*args, **kwargs)
+-
+-    __builtin__.print = print
+-
+-
+-def is_dist_avail_and_initialized():
+-    if not dist.is_available():
+-        return False
+-    if not dist.is_initialized():
+-        return False
+-    return True
+-
+-
+-def get_world_size():
+-    if not is_dist_avail_and_initialized():
+-        return 1
+-    return dist.get_world_size()
+-
+-
+-def get_rank():
+-    if not is_dist_avail_and_initialized():
+-        return 0
+-    return dist.get_rank()
+-
+-
+-def is_main_process():
+-    return get_rank() == 0
+-
+-
+-def save_on_master(*args, **kwargs):
+-    if is_main_process():
+-        torch.save(*args, **kwargs)
+-
+-
+-def init_distributed_mode(args):
+-    # if args.dist_on_itp:
+-    #     args.rank = int(os.environ['OMPI_COMM_WORLD_RANK'])
+-    #     args.world_size = int(os.environ['OMPI_COMM_WORLD_SIZE'])
+-    #     args.gpu = int(os.environ['OMPI_COMM_WORLD_LOCAL_RANK'])
+-    #     args.dist_url = "tcp://%s:%s" % (os.environ['MASTER_ADDR'], os.environ['MASTER_PORT'])
+-    #     os.environ['LOCAL_RANK'] = str(args.gpu)
+-    #     os.environ['RANK'] = str(args.rank)
+-    #     os.environ['WORLD_SIZE'] = str(args.world_size)
+-    # elif 'SLURM_PROCID' in os.environ:
+-    #     args.rank = int(os.environ['SLURM_PROCID'])
+-    #     args.gpu = int(os.environ['SLURM_LOCALID'])
+-    #     args.world_size = int(os.environ['SLURM_NTASKS'])
+-    #     os.environ['RANK'] = str(args.rank)
+-    #     os.environ['LOCAL_RANK'] = str(args.gpu)
+-    #     os.environ['WORLD_SIZE'] = str(args.world_size)
+-
+-    #     node_list = os.environ['SLURM_NODELIST']
+-    #     addr = subprocess.getoutput(
+-    #         f'scontrol show hostname {node_list} | head -n1')
+-    #     if 'MASTER_ADDR' not in os.environ:
+-    #         os.environ['MASTER_ADDR'] = addr
+-    # elif 'RANK' in os.environ and 'WORLD_SIZE' in os.environ:
+-    #     args.rank = int(os.environ["RANK"])
+-    #     args.world_size = int(os.environ['WORLD_SIZE'])
+-    #     args.gpu = int(os.environ['LOCAL_RANK'])
+-    # else:
+-    #     print('Not using distributed mode')
+-    #     args.distributed = False
+-    #     return
+-
+-    args.distributed = True
+-    args.rank = args.local_rank 
+-    args.world_size = args.nprocs
+-    args.gpu = args.local_rank 
+-    
+-    torch.cuda.set_device(args.gpu)
+-    args.dist_backend = 'nccl'
+-    args.dist_url=f'tcp://127.0.0.1:{args.port}'
+-    
+-    print('| distributed init (rank {}): {}, gpu {}, word size {}'.format(
+-        args.rank, args.dist_url, args.gpu, args.world_size), flush=True)
+-    torch.distributed.init_process_group(backend=args.dist_backend, init_method=args.dist_url,
+-                                         world_size=args.world_size, rank=args.rank,
+-                                         group_name='mtorch')
+-
+-    torch.distributed.barrier()
+-    # assert torch.distributed.is_initialized()
+-    setup_for_distributed(args.rank == 0)
+-
+-
+-def load_state_dict(model, state_dict, prefix='', ignore_missing="relative_position_index"):
+-    missing_keys = []
+-    unexpected_keys = []
+-    error_msgs = []
+-    metadata = getattr(state_dict, '_metadata', None)
+-    state_dict = state_dict.copy()
+-    if metadata is not None:
+-        state_dict._metadata = metadata
+-
+-    def load(module, prefix=''):
+-        local_metadata = {} if metadata is None else metadata.get(
+-            prefix[:-1], {})
+-        module._load_from_state_dict(
+-            state_dict, prefix, local_metadata, True, missing_keys, unexpected_keys, error_msgs)
+-        for name, child in module._modules.items():
+-            if child is not None:
+-                load(child, prefix + name + '.')
+-
+-    load(model, prefix=prefix)
+-
+-    warn_missing_keys = []
+-    ignore_missing_keys = []
+-    for key in missing_keys:
+-        keep_flag = True
+-        for ignore_key in ignore_missing.split('|'):
+-            if ignore_key in key:
+-                keep_flag = False
+-                break
+-        if keep_flag:
+-            warn_missing_keys.append(key)
+-        else:
+-            ignore_missing_keys.append(key)
+-
+-    missing_keys = warn_missing_keys
+-
+-    if len(missing_keys) > 0:
+-        print("Weights of {} not initialized from pretrained model: {}".format(
+-            model.__class__.__name__, missing_keys))
+-    if len(unexpected_keys) > 0:
+-        print("Weights from pretrained model not used in {}: {}".format(
+-            model.__class__.__name__, unexpected_keys))
+-    if len(ignore_missing_keys) > 0:
+-        print("Ignored weights of {} not initialized from pretrained model: {}".format(
+-            model.__class__.__name__, ignore_missing_keys))
+-    if len(error_msgs) > 0:
+-        print('\n'.join(error_msgs))
+-
+-
+-class NativeScalerWithGradNormCount:
+-    state_dict_key = "amp_scaler"
+-
+-    def __init__(self):
+-        self._scaler = torch.cuda.amp.GradScaler()
+-
+-    def __call__(self, loss, optimizer, clip_grad=None, parameters=None, create_graph=False, update_grad=True):
+-        self._scaler.scale(loss).backward(create_graph=create_graph)
+-        if update_grad:
+-            if clip_grad is not None:
+-                assert parameters is not None
+-                self._scaler.unscale_(optimizer)  # unscale the gradients of optimizer's assigned params in-place
+-                norm = torch.nn.utils.clip_grad_norm_(parameters, clip_grad)
+-            else:
+-                self._scaler.unscale_(optimizer)
+-                norm = get_grad_norm_(parameters)
+-            self._scaler.step(optimizer)
+-            self._scaler.update()
+-        else:
+-            norm = None
+-        return norm
+-
+-    def state_dict(self):
+-        return self._scaler.state_dict()
+-
+-    def load_state_dict(self, state_dict):
+-        self._scaler.load_state_dict(state_dict)
+-
+-
+-def get_grad_norm_(parameters, norm_type: float = 2.0) -> torch.Tensor:
+-    if isinstance(parameters, torch.Tensor):
+-        parameters = [parameters]
+-    parameters = [p for p in parameters if p.grad is not None]
+-    norm_type = float(norm_type)
+-    if len(parameters) == 0:
+-        return torch.tensor(0.)
+-    device = parameters[0].grad.device
+-    if norm_type == inf:
+-        total_norm = max(p.grad.detach().abs().max().to(device) for p in parameters)
+-    else:
+-        total_norm = torch.norm(torch.stack([torch.norm(p.grad.detach(), norm_type).to(device) for p in parameters]), norm_type)
+-    return total_norm
+-
+-
+-def cosine_scheduler(base_value, final_value, epochs, niter_per_ep, warmup_epochs=0,
+-                     start_warmup_value=0, warmup_steps=-1):
+-    warmup_schedule = np.array([])
+-    warmup_iters = warmup_epochs * niter_per_ep
+-    if warmup_steps > 0:
+-        warmup_iters = warmup_steps
+-    print("Set warmup steps = %d" % warmup_iters)
+-    if warmup_epochs > 0:
+-        warmup_schedule = np.linspace(start_warmup_value, base_value, warmup_iters)
+-
+-    iters = np.arange(epochs * niter_per_ep - warmup_iters)
+-    schedule = np.array(
+-        [final_value + 0.5 * (base_value - final_value) * (1 + math.cos(math.pi * i / (len(iters)))) for i in iters])
+-
+-    schedule = np.concatenate((warmup_schedule, schedule))
+-
+-    assert len(schedule) == epochs * niter_per_ep
+-    return schedule
+-
+-
+-def save_model(args, epoch, model, model_without_ddp, optimizer, loss_scaler, model_ema=None, is_best=False):
+-    output_dir = Path(args.output_dir)
+-    epoch_name = str(epoch)
+-    if loss_scaler is not None:
+-        checkpoint_paths = [output_dir / ('checkpoint.pth')]
+-        if (epoch + 1) % args.save_ckpt_freq == 0:
+-            checkpoint_paths.append(
+-                output_dir / (f'checkpoint-{epoch_name}.pth' ))
+-            # checkpoint_paths = []
+-        if is_best:
+-            checkpoint_paths = [output_dir / 'checkpoint-best.pth']
+-        for checkpoint_path in checkpoint_paths:
+-            to_save = {
+-                'model': model_without_ddp.state_dict(),
+-                'optimizer': optimizer.state_dict() if str(checkpoint_path).endswith('checkpoint.pth') else None,
+-                'epoch': epoch,
+-                'scaler': loss_scaler.state_dict(),
+-                'args': args,
+-            }
+-
+-            if model_ema is not None:
+-                print(f'saving {epoch_name} epoch model to checkpoint_path.')
+-                to_save['model_ema'] = get_state_dict(model_ema)
+-
+-            save_on_master(to_save, checkpoint_path)
+-    else:
+-        client_state = {'epoch': epoch}
+-        if model_ema is not None:
+-            client_state['model_ema'] = get_state_dict(model_ema)
+-        model.save_checkpoint(save_dir=args.output_dir, tag="checkpoint-%s" % epoch_name, client_state=client_state)
+-
+-
+-def auto_load_model(args, model, model_without_ddp, optimizer, loss_scaler, model_ema=None):
+-    output_dir = Path(args.output_dir)
+-    if loss_scaler is not None:
+-        # torch.amp
+-        # if args.auto_resume and len(args.resume) == 0:
+-        #     import glob
+-        #     all_checkpoints = glob.glob(os.path.join(output_dir, 'checkpoint-*.pth'))
+-        #     latest_ckpt = -1
+-        #     for ckpt in all_checkpoints:
+-        #         t = ckpt.split('-')[-1].split('.')[0]
+-        #         if t.isdigit():
+-        #             latest_ckpt = max(int(t), latest_ckpt)
+-        #     if latest_ckpt >= 0:
+-        #         args.resume = os.path.join(output_dir, 'checkpoint-%d.pth' % latest_ckpt)
+-        if os.path.exists(os.path.join(output_dir, 'checkpoint.pth')):
+-            args.resume = os.path.join(output_dir, 'checkpoint.pth')
+-        print("Auto resume checkpoint: %s" % args.resume)
+-
+-        if args.resume:
+-            if args.resume.startswith('https'):
+-                checkpoint = torch.hub.load_state_dict_from_url(
+-                    args.resume, map_location='cpu', check_hash=True)
+-            else:
+-                checkpoint = torch.load(args.resume, map_location='cpu')
+-            model_without_ddp.load_state_dict(checkpoint['model'])
+-            print("Resume checkpoint %s" % args.resume)
+-            if 'optimizer' in checkpoint and 'epoch' in checkpoint:
+-                optimizer.load_state_dict(checkpoint['optimizer'])
+-                # me: handling to eval best checkpoint
+-                if checkpoint['epoch'] != 'best':
+-                    args.start_epoch = checkpoint['epoch'] + 1
+-                else:
+-                    assert args.eval, f"Error: can not resume from 'best' checkpoint because checkpoint['epoch'] is not available. "
+-                if hasattr(args, 'model_ema') and args.model_ema:
+-                    _load_checkpoint_for_ema(model_ema, checkpoint['model_ema'])
+-                if 'scaler' in checkpoint:
+-                    loss_scaler.load_state_dict(checkpoint['scaler'])
+-                print("With optim & sched!")
+-    else:
+-        # deepspeed, only support '--auto_resume'.
+-        if args.auto_resume:
+-            import glob
+-            all_checkpoints = glob.glob(os.path.join(output_dir, 'checkpoint-*'))
+-            latest_ckpt = -1
+-            for ckpt in all_checkpoints:
+-                t = ckpt.split('-')[-1].split('.')[0]
+-                if t.isdigit():
+-                    latest_ckpt = max(int(t), latest_ckpt)
+-            if latest_ckpt >= 0:
+-                args.resume = os.path.join(output_dir, 'checkpoint-%d' % latest_ckpt)
+-                print("Auto resume checkpoint: %d" % latest_ckpt)
+-                _, client_states = model.load_checkpoint(args.output_dir, tag='checkpoint-%d' % latest_ckpt)
+-                args.start_epoch = client_states['epoch'] + 1
+-                if model_ema is not None:
+-                    if args.model_ema:
+-                        _load_checkpoint_for_ema(model_ema, client_states['model_ema'])
+-
+-
+-def create_ds_config(args):
+-    args.deepspeed_config = os.path.join(args.output_dir, "deepspeed_config.json")
+-    with open(args.deepspeed_config, mode="w") as writer:
+-        ds_config = {
+-            "train_batch_size": args.batch_size * args.update_freq * get_world_size(),
+-            "train_micro_batch_size_per_gpu": args.batch_size,
+-            "steps_per_print": 1000,
+-            "optimizer": {
+-                "type": "Adam",
+-                "adam_w_mode": True,
+-                "params": {
+-                    "lr": args.lr,
+-                    "weight_decay": args.weight_decay,
+-                    "bias_correction": True,
+-                    "betas": [
+-                        0.9,
+-                        0.999
+-                    ],
+-                    "eps": 1e-8
+-                }
+-            },
+-            "fp16": {
+-                "enabled": True,
+-                "loss_scale": 0,
+-                "initial_scale_power": 7,
+-                "loss_scale_window": 128
+-            }
+-        }
+-
+-        writer.write(json.dumps(ds_config, indent=2))
+-
+-def multiple_samples_collate(batch, fold=False):
+-    """
+-    Collate function for repeated augmentation. Each instance in the batch has
+-    more than one sample.
+-    Args:
+-        batch (tuple or list): data batch to collate.
+-    Returns:
+-        (tuple): collated data batch.
+-    """
+-    inputs, labels, video_idx = zip(*batch)
+-    inputs = [item for sublist in inputs for item in sublist]
+-    labels = [item for sublist in labels for item in sublist]
+-    video_idx = [item for sublist in video_idx for item in sublist]
+-    inputs, labels, video_idx, extra_data = (
+-        default_collate(inputs),
+-        default_collate(labels),
+-        default_collate(video_idx),
+-        default_collate(extra_data),
+-    )
+-    if fold:
+-        return [inputs], labels, video_idx, extra_data
+-    else:
+-        return inputs, labels, video_idx, extra_data
+-
+-class ImbalancedDatasetSampler(torch.utils.data.sampler.Sampler):
+-    """Samples elements randomly from a given list of indices for imbalanced dataset
+-
+-    Arguments:
+-        indices: a list of indices
+-        num_samples: number of samples to draw
+-        callback_get_label: a callback-like function which takes two arguments - dataset and index
+-    """
+-
+-    def __init__(
+-        self,
+-        dataset,
+-        labels: list = None,
+-        indices: list = None,
+-        num_samples: int = None,
+-        callback_get_label: Callable = None,
+-    ):
+-        # if indices is not provided, all elements in the dataset will be considered
+-        self.indices = list(range(len(dataset))) if indices is None else indices
+-
+-        # define custom callback
+-        self.callback_get_label = callback_get_label
+-
+-        # if num_samples is not provided, draw `len(indices)` samples in each iteration
+-        self.num_samples = len(self.indices) if num_samples is None else num_samples
+-
+-        # distribution of classes in the dataset
+-        df = pd.DataFrame()
+-        df["label"] = self._get_labels(dataset) if labels is None else labels
+-        df.index = self.indices
+-        df = df.sort_index()
+-
+-        label_to_count = df["label"].value_counts()
+-
+-        weights = 1.0 / label_to_count[df["label"]]
+-
+-        self.weights = torch.DoubleTensor(weights.to_list())
+-
+-    def _get_labels(self, dataset):
+-        if self.callback_get_label:
+-            return self.callback_get_label(dataset)
+-        elif isinstance(dataset, torch.utils.data.TensorDataset):
+-            return dataset.tensors[1]
+-        elif isinstance(dataset, torchvision.datasets.MNIST):
+-            return dataset.train_labels.tolist()
+-        elif isinstance(dataset, torchvision.datasets.ImageFolder):
+-            return [x[1] for x in dataset.imgs]
+-        elif isinstance(dataset, torchvision.datasets.DatasetFolder):
+-            return dataset.samples[:][1]
+-        elif isinstance(dataset, torch.utils.data.Subset):
+-            return dataset.dataset.imgs[:][1]
+-        elif isinstance(dataset, torch.utils.data.Dataset):
+-            return dataset.get_labels()
+-        else:
+-            raise NotImplementedError
+-
+-    def __iter__(self):
+-        return (self.indices[i] for i in torch.multinomial(self.weights, self.num_samples, replacement=True))
+-
+-    def __len__(self):
+-        return self.num_samples
+-    
+-    
+-
+-class DistributedSamplerWrapper(DistributedSampler):
+-    """
+-    # ##################### Copied from catalyst #####################
+-    # https://github.com/catalyst-team/catalyst/blob/e99f90655d0efcf22559a46e928f0f98c9807ebf/catalyst/data/sampler.py#L499
+-
+-    Wrapper over `Sampler` for distributed training.
+-    Allows you to use any sampler in distributed mode.
+-    It is especially useful in conjunction with
+-    `torch.nn.parallel.DistributedDataParallel`. In such case, each
+-    process can pass a DistributedSamplerWrapper instance as a DataLoader
+-    sampler, and load a subset of subsampled data of the original dataset
+-    that is exclusive to it.
+-    .. note::
+-        Sampler is assumed to be of constant size.
+-    """
+-
+-    def __init__(
+-        self,
+-        sampler,
+-        num_replicas: Optional[int] = None,
+-        rank: Optional[int] = None,
+-        shuffle: bool = True,
+-    ):
+-        """
+-        Args:
+-            sampler: Sampler used for subsampling
+-            num_replicas (int, optional): Number of processes participating in
+-                distributed training
+-            rank (int, optional): Rank of the current process
+-                within ``num_replicas``
+-            shuffle (bool, optional): If true (default),
+-                sampler will shuffle the indices
+-        """
+-        super(DistributedSamplerWrapper, self).__init__(
+-            DatasetFromSampler(sampler),
+-            num_replicas=num_replicas,
+-            rank=rank,
+-            shuffle=shuffle,
+-        )
+-        self.sampler = sampler
+-
+-    def __iter__(self) -> Iterator[int]:
+-        """Iterate over sampler.
+-        Returns:
+-            python iterator
+-        """
+-        self.dataset = DatasetFromSampler(self.sampler)
+-        indexes_of_indexes = super().__iter__()
+-        subsampler_indexes = self.dataset
+-        return iter(itemgetter(*indexes_of_indexes)(subsampler_indexes))
+-
+-
+-class DatasetFromSampler(Dataset):
+-    """
+-    # ##################### Copied from catalyst #####################
+-    # https://github.com/catalyst-team/catalyst/blob/e99f90655d0efcf22559a46e928f0f98c9807ebf/catalyst/data/sampler.py#L499
+-
+-    Dataset to create indexes from `Sampler`.
+-    Args:
+-        sampler: PyTorch sampler
+-    """
+-
+-    def __init__(self, sampler: Sampler):
+-        """Initialisation for DatasetFromSampler."""
+-        self.sampler = sampler
+-        self.sampler_list = None
+-
+-    def __getitem__(self, index: int):
+-        """Gets element of the dataset.
+-        Args:
+-            index: index of the element in the dataset
+-        Returns:
+-            Single element by index
+-        """
+-        if self.sampler_list is None:
+-            self.sampler_list = list(self.sampler)
+-        return self.sampler_list[index]
+-
+-    def __len__(self) -> int:
+-        """
+-        Returns:
+-            int: length of the dataset
+-        """
+-        return len(self.sampler)
+-    
+-from collections import Counter
+-class OversampledDataset(Dataset):
+-    def __init__(self, original_dataset, oversample_class, oversample_factor=None):
+-        self.original_dataset = original_dataset
+-        self.oversample_class = oversample_class
+-
+-        # Count the number of samples for each class in the original dataset
+-        self.class_counts = Counter(original_dataset.get_labels())
+-
+-        # Calculate the desired number of samples for the oversampled class
+-        target_count = self.class_counts[oversample_class]
+-        if not oversample_factor:
+-            max_count = max(self.class_counts.values())
+-            self.oversample_factor = max_count // target_count
+-        labels = np.array(original_dataset.get_labels())
+-        oversample_index = np.where(labels == oversample_class)[0]
+-        oversample_data = np.array(original_dataset.dataset_samples)[oversample_index]
+-        oversamples = np.random.choice(oversample_data, int(target_count * self.oversample_factor)).tolist()
+-        original_dataset.dataset_samples.extend(oversamples)
+-        original_dataset.label_array.extend([oversample_class]*int(target_count * self.oversample_factor))
+-
+-    def __len__(self):
+-        return len(self.original_dataset)
+-
+-    def __getitem__(self, idx):
+-        # Get the original sample
+-        sample = self.original_dataset[idx]
+-
++import io
++import os
++import math
++import time
++import json
++from collections import defaultdict, deque
++import datetime
++import numpy as np
++from timm.utils import get_state_dict
++from torch.utils.data._utils.collate import default_collate
++from pathlib import Path
++import subprocess
++import torch
++import pandas as pd
++from typing import Callable
++import torchvision
++import torch.distributed as dist
++try:
++    from torch._six import inf
++except:
++    from torch import inf
++import random
++import math
++from operator import itemgetter
++from typing import Iterator, List, Optional
++from torch.utils.data import Dataset, Sampler, DistributedSampler
++
++
++from tensorboardX import SummaryWriter
++
++
++class SmoothedValue(object):
++    """Track a series of values and provide access to smoothed values over a
++    window or the global series average.
++    """
++
++    def __init__(self, window_size=20, fmt=None):
++        if fmt is None:
++            fmt = "{median:.4f} ({global_avg:.4f})"
++        self.deque = deque(maxlen=window_size)
++        self.total = 0.0
++        self.count = 0
++        self.fmt = fmt
++
++    def update(self, value, n=1):
++        self.deque.append(value)
++        self.count += n
++        self.total += value * n
++
++    def synchronize_between_processes(self):
++        """
++        Warning: does not synchronize the deque!
++        """
++        if not is_dist_avail_and_initialized():
++            return
++        t = torch.tensor([self.count, self.total], dtype=torch.float64, device='cuda')
++        dist.barrier()
++        dist.all_reduce(t)
++        t = t.tolist()
++        self.count = int(t[0])
++        self.total = t[1]
++
++    @property
++    def median(self):
++        d = torch.tensor(list(self.deque))
++        return d.median().item()
++
++    @property
++    def avg(self):
++        d = torch.tensor(list(self.deque), dtype=torch.float32)
++        return d.mean().item()
++
++    @property
++    def global_avg(self):
++        return self.total / self.count
++
++    @property
++    def max(self):
++        return max(self.deque)
++
++    @property
++    def value(self):
++        return self.deque[-1]
++
++    def __str__(self):
++        return self.fmt.format(
++            median=self.median,
++            avg=self.avg,
++            global_avg=self.global_avg,
++            max=self.max,
++            value=self.value)
++
++
++class MetricLogger(object):
++    def __init__(self, delimiter="\t"):
++        self.meters = defaultdict(SmoothedValue)
++        self.delimiter = delimiter
++
++    def update(self, **kwargs):
++        for k, v in kwargs.items():
++            if v is None:
++                continue
++            if isinstance(v, torch.Tensor):
++                v = v.item()
++            assert isinstance(v, (float, int))
++            self.meters[k].update(v)
++
++    def __getattr__(self, attr):
++        if attr in self.meters:
++            return self.meters[attr]
++        if attr in self.__dict__:
++            return self.__dict__[attr]
++        raise AttributeError("'{}' object has no attribute '{}'".format(
++            type(self).__name__, attr))
++
++    def __str__(self):
++        loss_str = []
++        for name, meter in self.meters.items():
++            loss_str.append(
++                "{}: {}".format(name, str(meter))
++            )
++        return self.delimiter.join(loss_str)
++
++    def synchronize_between_processes(self):
++        for meter in self.meters.values():
++            meter.synchronize_between_processes()
++
++    def add_meter(self, name, meter):
++        self.meters[name] = meter
++
++    def log_every(self, iterable, print_freq, header=None):
++        i = 0
++        if not header:
++            header = ''
++        start_time = time.time()
++        end = time.time()
++        iter_time = SmoothedValue(fmt='{avg:.4f}')
++        data_time = SmoothedValue(fmt='{avg:.4f}')
++        space_fmt = ':' + str(len(str(len(iterable)))) + 'd'
++        log_msg = [
++            header,
++            '[{0' + space_fmt + '}/{1}]',
++            'eta: {eta}',
++            '{meters}',
++            'time: {time}',
++            'data: {data}'
++        ]
++        if torch.cuda.is_available():
++            log_msg.append('max mem: {memory:.0f}')
++        log_msg = self.delimiter.join(log_msg)
++        MB = 1024.0 * 1024.0
++        for obj in iterable:
++            data_time.update(time.time() - end)
++            yield obj
++            iter_time.update(time.time() - end)
++            if i % print_freq == 0 or i == len(iterable) - 1:
++                eta_seconds = iter_time.global_avg * (len(iterable) - i)
++                eta_string = str(datetime.timedelta(seconds=int(eta_seconds)))
++                if torch.cuda.is_available():
++                    print(log_msg.format(
++                        i, len(iterable), eta=eta_string,
++                        meters=str(self),
++                        time=str(iter_time), data=str(data_time),
++                        memory=torch.cuda.max_memory_allocated() / MB))
++                else:
++                    print(log_msg.format(
++                        i, len(iterable), eta=eta_string,
++                        meters=str(self),
++                        time=str(iter_time), data=str(data_time)))
++            i += 1
++            end = time.time()
++        total_time = time.time() - start_time
++        total_time_str = str(datetime.timedelta(seconds=int(total_time)))
++        print('{} Total time: {} ({:.4f} s / it)'.format(
++            header, total_time_str, total_time / len(iterable)))
++
++
++class TensorboardLogger(object):
++    def __init__(self, log_dir):
++        self.writer = SummaryWriter(logdir=log_dir)
++        self.step = 0
++
++    def set_step(self, step=None):
++        if step is not None:
++            self.step = step
++        else:
++            self.step += 1
++
++    def update(self, head='scalar', step=None, **kwargs):
++        for k, v in kwargs.items():
++            if v is None:
++                continue
++            if isinstance(v, torch.Tensor):
++                v = v.item()
++            assert isinstance(v, (float, int))
++            self.writer.add_scalar(head + "/" + k, v, self.step if step is None else step)
++
++    def flush(self):
++        self.writer.flush()
++
++def seed_worker(worker_id):
++    worker_seed = torch.initial_seed() % 2**32
++    np.random.seed(worker_seed)
++    random.seed(worker_seed)
++    
++def _load_checkpoint_for_ema(model_ema, checkpoint):
++    """
++    Workaround for ModelEma._load_checkpoint to accept an already-loaded object
++    """
++    mem_file = io.BytesIO()
++    torch.save(checkpoint, mem_file)
++    mem_file.seek(0)
++    model_ema._load_checkpoint(mem_file)
++
++
++def setup_for_distributed(is_master):
++    """
++    This function disables printing when not in master process
++    """
++    import builtins as __builtin__
++    builtin_print = __builtin__.print
++
++    def print(*args, **kwargs):
++        force = kwargs.pop('force', False)
++        if is_master or force:
++            builtin_print(*args, **kwargs)
++
++    __builtin__.print = print
++
++
++def is_dist_avail_and_initialized():
++    if not dist.is_available():
++        return False
++    if not dist.is_initialized():
++        return False
++    return True
++
++
++def get_world_size():
++    if not is_dist_avail_and_initialized():
++        return 1
++    return dist.get_world_size()
++
++
++def get_rank():
++    if not is_dist_avail_and_initialized():
++        return 0
++    return dist.get_rank()
++
++
++def is_main_process():
++    return get_rank() == 0
++
++
++def save_on_master(*args, **kwargs):
++    if is_main_process():
++        torch.save(*args, **kwargs)
++
++
++def init_distributed_mode(args):
++    # if args.dist_on_itp:
++    #     args.rank = int(os.environ['OMPI_COMM_WORLD_RANK'])
++    #     args.world_size = int(os.environ['OMPI_COMM_WORLD_SIZE'])
++    #     args.gpu = int(os.environ['OMPI_COMM_WORLD_LOCAL_RANK'])
++    #     args.dist_url = "tcp://%s:%s" % (os.environ['MASTER_ADDR'], os.environ['MASTER_PORT'])
++    #     os.environ['LOCAL_RANK'] = str(args.gpu)
++    #     os.environ['RANK'] = str(args.rank)
++    #     os.environ['WORLD_SIZE'] = str(args.world_size)
++    # elif 'SLURM_PROCID' in os.environ:
++    #     args.rank = int(os.environ['SLURM_PROCID'])
++    #     args.gpu = int(os.environ['SLURM_LOCALID'])
++    #     args.world_size = int(os.environ['SLURM_NTASKS'])
++    #     os.environ['RANK'] = str(args.rank)
++    #     os.environ['LOCAL_RANK'] = str(args.gpu)
++    #     os.environ['WORLD_SIZE'] = str(args.world_size)
++
++    #     node_list = os.environ['SLURM_NODELIST']
++    #     addr = subprocess.getoutput(
++    #         f'scontrol show hostname {node_list} | head -n1')
++    #     if 'MASTER_ADDR' not in os.environ:
++    #         os.environ['MASTER_ADDR'] = addr
++    # elif 'RANK' in os.environ and 'WORLD_SIZE' in os.environ:
++    #     args.rank = int(os.environ["RANK"])
++    #     args.world_size = int(os.environ['WORLD_SIZE'])
++    #     args.gpu = int(os.environ['LOCAL_RANK'])
++    # else:
++    #     print('Not using distributed mode')
++    #     args.distributed = False
++    #     return
++
++    args.distributed = True
++    args.rank = args.local_rank 
++    args.world_size = args.nprocs
++    args.gpu = args.local_rank 
++    
++    torch.cuda.set_device(args.gpu)
++    args.dist_backend = 'nccl'
++    args.dist_url=f'tcp://127.0.0.1:{args.port}'
++    
++    print('| distributed init (rank {}): {}, gpu {}, word size {}'.format(
++        args.rank, args.dist_url, args.gpu, args.world_size), flush=True)
++    torch.distributed.init_process_group(backend=args.dist_backend, init_method=args.dist_url,
++                                         world_size=args.world_size, rank=args.rank,
++                                         group_name='mtorch')
++
++    torch.distributed.barrier()
++    # assert torch.distributed.is_initialized()
++    setup_for_distributed(args.rank == 0)
++
++
++def load_state_dict(model, state_dict, prefix='', ignore_missing="relative_position_index"):
++    missing_keys = []
++    unexpected_keys = []
++    error_msgs = []
++    metadata = getattr(state_dict, '_metadata', None)
++    state_dict = state_dict.copy()
++    if metadata is not None:
++        state_dict._metadata = metadata
++
++    def load(module, prefix=''):
++        local_metadata = {} if metadata is None else metadata.get(
++            prefix[:-1], {})
++        module._load_from_state_dict(
++            state_dict, prefix, local_metadata, True, missing_keys, unexpected_keys, error_msgs)
++        for name, child in module._modules.items():
++            if child is not None:
++                load(child, prefix + name + '.')
++
++    load(model, prefix=prefix)
++
++    warn_missing_keys = []
++    ignore_missing_keys = []
++    for key in missing_keys:
++        keep_flag = True
++        for ignore_key in ignore_missing.split('|'):
++            if ignore_key in key:
++                keep_flag = False
++                break
++        if keep_flag:
++            warn_missing_keys.append(key)
++        else:
++            ignore_missing_keys.append(key)
++
++    missing_keys = warn_missing_keys
++
++    if len(missing_keys) > 0:
++        print("Weights of {} not initialized from pretrained model: {}".format(
++            model.__class__.__name__, missing_keys))
++    if len(unexpected_keys) > 0:
++        print("Weights from pretrained model not used in {}: {}".format(
++            model.__class__.__name__, unexpected_keys))
++    if len(ignore_missing_keys) > 0:
++        print("Ignored weights of {} not initialized from pretrained model: {}".format(
++            model.__class__.__name__, ignore_missing_keys))
++    if len(error_msgs) > 0:
++        print('\n'.join(error_msgs))
++
++
++class NativeScalerWithGradNormCount:
++    state_dict_key = "amp_scaler"
++
++    def __init__(self):
++        self._scaler = torch.cuda.amp.GradScaler()
++
++    def __call__(self, loss, optimizer, clip_grad=None, parameters=None, create_graph=False, update_grad=True):
++        self._scaler.scale(loss).backward(create_graph=create_graph)
++        if update_grad:
++            if clip_grad is not None:
++                assert parameters is not None
++                self._scaler.unscale_(optimizer)  # unscale the gradients of optimizer's assigned params in-place
++                norm = torch.nn.utils.clip_grad_norm_(parameters, clip_grad)
++            else:
++                self._scaler.unscale_(optimizer)
++                norm = get_grad_norm_(parameters)
++            self._scaler.step(optimizer)
++            self._scaler.update()
++        else:
++            norm = None
++        return norm
++
++    def state_dict(self):
++        return self._scaler.state_dict()
++
++    def load_state_dict(self, state_dict):
++        self._scaler.load_state_dict(state_dict)
++
++
++def get_grad_norm_(parameters, norm_type: float = 2.0) -> torch.Tensor:
++    if isinstance(parameters, torch.Tensor):
++        parameters = [parameters]
++    parameters = [p for p in parameters if p.grad is not None]
++    norm_type = float(norm_type)
++    if len(parameters) == 0:
++        return torch.tensor(0.)
++    device = parameters[0].grad.device
++    if norm_type == inf:
++        total_norm = max(p.grad.detach().abs().max().to(device) for p in parameters)
++    else:
++        total_norm = torch.norm(torch.stack([torch.norm(p.grad.detach(), norm_type).to(device) for p in parameters]), norm_type)
++    return total_norm
++
++
++def cosine_scheduler(base_value, final_value, epochs, niter_per_ep, warmup_epochs=0,
++                     start_warmup_value=0, warmup_steps=-1):
++    warmup_schedule = np.array([])
++    warmup_iters = warmup_epochs * niter_per_ep
++    if warmup_steps > 0:
++        warmup_iters = warmup_steps
++    print("Set warmup steps = %d" % warmup_iters)
++    if warmup_epochs > 0:
++        warmup_schedule = np.linspace(start_warmup_value, base_value, warmup_iters)
++
++    iters = np.arange(epochs * niter_per_ep - warmup_iters)
++    schedule = np.array(
++        [final_value + 0.5 * (base_value - final_value) * (1 + math.cos(math.pi * i / (len(iters)))) for i in iters])
++
++    schedule = np.concatenate((warmup_schedule, schedule))
++
++    assert len(schedule) == epochs * niter_per_ep
++    return schedule
++
++
++def save_model(args, epoch, model, model_without_ddp, optimizer, loss_scaler, model_ema=None, is_best=False):
++    output_dir = Path(args.output_dir)
++    epoch_name = str(epoch)
++    if loss_scaler is not None:
++        checkpoint_paths = [output_dir / ('checkpoint.pth')]
++        if (epoch + 1) % args.save_ckpt_freq == 0:
++            checkpoint_paths.append(
++                output_dir / (f'checkpoint-{epoch_name}.pth' ))
++            # checkpoint_paths = []
++        if is_best:
++            checkpoint_paths = [output_dir / 'checkpoint-best.pth']
++        for checkpoint_path in checkpoint_paths:
++            to_save = {
++                'model': model_without_ddp.state_dict(),
++                'optimizer': optimizer.state_dict() if str(checkpoint_path).endswith('checkpoint.pth') else None,
++                'epoch': epoch,
++                'scaler': loss_scaler.state_dict(),
++                'args': args,
++            }
++
++            if model_ema is not None:
++                print(f'saving {epoch_name} epoch model to checkpoint_path.')
++                to_save['model_ema'] = get_state_dict(model_ema)
++
++            save_on_master(to_save, checkpoint_path)
++    else:
++        client_state = {'epoch': epoch}
++        if model_ema is not None:
++            client_state['model_ema'] = get_state_dict(model_ema)
++        model.save_checkpoint(save_dir=args.output_dir, tag="checkpoint-%s" % epoch_name, client_state=client_state)
++
++
++def auto_load_model(args, model, model_without_ddp, optimizer, loss_scaler, model_ema=None):
++    output_dir = Path(args.output_dir)
++    if loss_scaler is not None:
++        # torch.amp
++        # if args.auto_resume and len(args.resume) == 0:
++        #     import glob
++        #     all_checkpoints = glob.glob(os.path.join(output_dir, 'checkpoint-*.pth'))
++        #     latest_ckpt = -1
++        #     for ckpt in all_checkpoints:
++        #         t = ckpt.split('-')[-1].split('.')[0]
++        #         if t.isdigit():
++        #             latest_ckpt = max(int(t), latest_ckpt)
++        #     if latest_ckpt >= 0:
++        #         args.resume = os.path.join(output_dir, 'checkpoint-%d.pth' % latest_ckpt)
++        if (not args.resume) and os.path.exists(os.path.join(output_dir, 'checkpoint.pth')):
++            args.resume = os.path.join(output_dir, 'checkpoint.pth')
++        print("Auto resume checkpoint: %s" % args.resume)
++
++        if args.resume:
++            if args.resume.startswith('https'):
++                checkpoint = torch.hub.load_state_dict_from_url(
++                    args.resume, map_location='cpu', check_hash=True)
++            else:
++                checkpoint = torch.load(args.resume, map_location='cpu')
++            model_without_ddp.load_state_dict(checkpoint['model'])
++            print("Resume checkpoint %s" % args.resume)
++            if 'optimizer' in checkpoint and checkpoint['optimizer'] is not None and 'epoch' in checkpoint:
++                optimizer.load_state_dict(checkpoint['optimizer'])
++                # me: handling to eval best checkpoint
++                if checkpoint['epoch'] != 'best':
++                    args.start_epoch = checkpoint['epoch'] + 1
++                else:
++                    assert args.eval, f"Error: can not resume from 'best' checkpoint because checkpoint['epoch'] is not available. "
++                if hasattr(args, 'model_ema') and args.model_ema:
++                    _load_checkpoint_for_ema(model_ema, checkpoint['model_ema'])
++                if 'scaler' in checkpoint:
++                    loss_scaler.load_state_dict(checkpoint['scaler'])
++                print("With optim & sched!")
++    else:
++        # deepspeed, only support '--auto_resume'.
++        if args.auto_resume:
++            import glob
++            all_checkpoints = glob.glob(os.path.join(output_dir, 'checkpoint-*'))
++            latest_ckpt = -1
++            for ckpt in all_checkpoints:
++                t = ckpt.split('-')[-1].split('.')[0]
++                if t.isdigit():
++                    latest_ckpt = max(int(t), latest_ckpt)
++            if latest_ckpt >= 0:
++                args.resume = os.path.join(output_dir, 'checkpoint-%d' % latest_ckpt)
++                print("Auto resume checkpoint: %d" % latest_ckpt)
++                _, client_states = model.load_checkpoint(args.output_dir, tag='checkpoint-%d' % latest_ckpt)
++                args.start_epoch = client_states['epoch'] + 1
++                if model_ema is not None:
++                    if args.model_ema:
++                        _load_checkpoint_for_ema(model_ema, client_states['model_ema'])
++
++
++def create_ds_config(args):
++    args.deepspeed_config = os.path.join(args.output_dir, "deepspeed_config.json")
++    with open(args.deepspeed_config, mode="w") as writer:
++        ds_config = {
++            "train_batch_size": args.batch_size * args.update_freq * get_world_size(),
++            "train_micro_batch_size_per_gpu": args.batch_size,
++            "steps_per_print": 1000,
++            "optimizer": {
++                "type": "Adam",
++                "adam_w_mode": True,
++                "params": {
++                    "lr": args.lr,
++                    "weight_decay": args.weight_decay,
++                    "bias_correction": True,
++                    "betas": [
++                        0.9,
++                        0.999
++                    ],
++                    "eps": 1e-8
++                }
++            },
++            "fp16": {
++                "enabled": True,
++                "loss_scale": 0,
++                "initial_scale_power": 7,
++                "loss_scale_window": 128
++            }
++        }
++
++        writer.write(json.dumps(ds_config, indent=2))
++
++def multiple_samples_collate(batch, fold=False):
++    """
++    Collate function for repeated augmentation. Each instance in the batch has
++    more than one sample.
++    Args:
++        batch (tuple or list): data batch to collate.
++    Returns:
++        (tuple): collated data batch.
++    """
++    inputs, labels, video_idx = zip(*batch)
++    inputs = [item for sublist in inputs for item in sublist]
++    labels = [item for sublist in labels for item in sublist]
++    video_idx = [item for sublist in video_idx for item in sublist]
++    inputs, labels, video_idx, extra_data = (
++        default_collate(inputs),
++        default_collate(labels),
++        default_collate(video_idx),
++        default_collate(extra_data),
++    )
++    if fold:
++        return [inputs], labels, video_idx, extra_data
++    else:
++        return inputs, labels, video_idx, extra_data
++
++class ImbalancedDatasetSampler(torch.utils.data.sampler.Sampler):
++    """Samples elements randomly from a given list of indices for imbalanced dataset
++
++    Arguments:
++        indices: a list of indices
++        num_samples: number of samples to draw
++        callback_get_label: a callback-like function which takes two arguments - dataset and index
++    """
++
++    def __init__(
++        self,
++        dataset,
++        labels: list = None,
++        indices: list = None,
++        num_samples: int = None,
++        callback_get_label: Callable = None,
++    ):
++        # if indices is not provided, all elements in the dataset will be considered
++        self.indices = list(range(len(dataset))) if indices is None else indices
++
++        # define custom callback
++        self.callback_get_label = callback_get_label
++
++        # if num_samples is not provided, draw `len(indices)` samples in each iteration
++        self.num_samples = len(self.indices) if num_samples is None else num_samples
++
++        # distribution of classes in the dataset
++        df = pd.DataFrame()
++        df["label"] = self._get_labels(dataset) if labels is None else labels
++        df.index = self.indices
++        df = df.sort_index()
++
++        label_to_count = df["label"].value_counts()
++
++        weights = 1.0 / label_to_count[df["label"]]
++
++        self.weights = torch.DoubleTensor(weights.to_list())
++
++    def _get_labels(self, dataset):
++        if self.callback_get_label:
++            return self.callback_get_label(dataset)
++        elif isinstance(dataset, torch.utils.data.TensorDataset):
++            return dataset.tensors[1]
++        elif isinstance(dataset, torchvision.datasets.MNIST):
++            return dataset.train_labels.tolist()
++        elif isinstance(dataset, torchvision.datasets.ImageFolder):
++            return [x[1] for x in dataset.imgs]
++        elif isinstance(dataset, torchvision.datasets.DatasetFolder):
++            return dataset.samples[:][1]
++        elif isinstance(dataset, torch.utils.data.Subset):
++            return dataset.dataset.imgs[:][1]
++        elif isinstance(dataset, torch.utils.data.Dataset):
++            return dataset.get_labels()
++        else:
++            raise NotImplementedError
++
++    def __iter__(self):
++        return (self.indices[i] for i in torch.multinomial(self.weights, self.num_samples, replacement=True))
++
++    def __len__(self):
++        return self.num_samples
++    
++    
++
++class DistributedSamplerWrapper(DistributedSampler):
++    """
++    # ##################### Copied from catalyst #####################
++    # https://github.com/catalyst-team/catalyst/blob/e99f90655d0efcf22559a46e928f0f98c9807ebf/catalyst/data/sampler.py#L499
++
++    Wrapper over `Sampler` for distributed training.
++    Allows you to use any sampler in distributed mode.
++    It is especially useful in conjunction with
++    `torch.nn.parallel.DistributedDataParallel`. In such case, each
++    process can pass a DistributedSamplerWrapper instance as a DataLoader
++    sampler, and load a subset of subsampled data of the original dataset
++    that is exclusive to it.
++    .. note::
++        Sampler is assumed to be of constant size.
++    """
++
++    def __init__(
++        self,
++        sampler,
++        num_replicas: Optional[int] = None,
++        rank: Optional[int] = None,
++        shuffle: bool = True,
++    ):
++        """
++        Args:
++            sampler: Sampler used for subsampling
++            num_replicas (int, optional): Number of processes participating in
++                distributed training
++            rank (int, optional): Rank of the current process
++                within ``num_replicas``
++            shuffle (bool, optional): If true (default),
++                sampler will shuffle the indices
++        """
++        super(DistributedSamplerWrapper, self).__init__(
++            DatasetFromSampler(sampler),
++            num_replicas=num_replicas,
++            rank=rank,
++            shuffle=shuffle,
++        )
++        self.sampler = sampler
++
++    def __iter__(self) -> Iterator[int]:
++        """Iterate over sampler.
++        Returns:
++            python iterator
++        """
++        self.dataset = DatasetFromSampler(self.sampler)
++        indexes_of_indexes = super().__iter__()
++        subsampler_indexes = self.dataset
++        return iter(itemgetter(*indexes_of_indexes)(subsampler_indexes))
++
++
++class DatasetFromSampler(Dataset):
++    """
++    # ##################### Copied from catalyst #####################
++    # https://github.com/catalyst-team/catalyst/blob/e99f90655d0efcf22559a46e928f0f98c9807ebf/catalyst/data/sampler.py#L499
++
++    Dataset to create indexes from `Sampler`.
++    Args:
++        sampler: PyTorch sampler
++    """
++
++    def __init__(self, sampler: Sampler):
++        """Initialisation for DatasetFromSampler."""
++        self.sampler = sampler
++        self.sampler_list = None
++
++    def __getitem__(self, index: int):
++        """Gets element of the dataset.
++        Args:
++            index: index of the element in the dataset
++        Returns:
++            Single element by index
++        """
++        if self.sampler_list is None:
++            self.sampler_list = list(self.sampler)
++        return self.sampler_list[index]
++
++    def __len__(self) -> int:
++        """
++        Returns:
++            int: length of the dataset
++        """
++        return len(self.sampler)
++    
++from collections import Counter
++class OversampledDataset(Dataset):
++    def __init__(self, original_dataset, oversample_class, oversample_factor=None):
++        self.original_dataset = original_dataset
++        self.oversample_class = oversample_class
++
++        # Count the number of samples for each class in the original dataset
++        self.class_counts = Counter(original_dataset.get_labels())
++
++        # Calculate the desired number of samples for the oversampled class
++        target_count = self.class_counts[oversample_class]
++        if not oversample_factor:
++            max_count = max(self.class_counts.values())
++            self.oversample_factor = max_count // target_count
++        labels = np.array(original_dataset.get_labels())
++        oversample_index = np.where(labels == oversample_class)[0]
++        oversample_data = np.array(original_dataset.dataset_samples)[oversample_index]
++        oversamples = np.random.choice(oversample_data, int(target_count * self.oversample_factor)).tolist()
++        original_dataset.dataset_samples.extend(oversamples)
++        original_dataset.label_array.extend([oversample_class]*int(target_count * self.oversample_factor))
++
++    def __len__(self):
++        return len(self.original_dataset)
++
++    def __getitem__(self, idx):
++        # Get the original sample
++        sample = self.original_dataset[idx]
++
+         return sample
+\ No newline at end of file
+
+
+=== 3. NEW UNTRACKED FILES CONTENT ===
+------------------------------------------
+FILE: evaluate.py
+------------------------------------------
+#!/usr/bin/env python3
+"""
+Evaluation script for S2D (Static to Dynamic) on DFEW dataset.
+Tests the trained checkpoint on the DFEW test set and outputs
+WAR, UAR, Per-Class Accuracies, Confusion Matrix, and compares directly
+against the paper's reported results in README.md.
+"""
+
+import os
+import sys
+import argparse
+import json
+import time
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, SequentialSampler
+from timm.models import create_model
+from sklearn.metrics import confusion_matrix, f1_score
+
+# Repository imports
+import model_finetuning
+from landmark import Landmark
+from datasets.datasets import build_dataset
+from engine_for_finetuning import final_test, merge
+
+# Emotion class mapping for DFEW (7 expressions)
+DFEW_CLASSES = [
+    'Happy',     # 0
+    'Sad',       # 1
+    'Neutral',   # 2
+    'Angry',     # 3
+    'Surprise',  # 4
+    'Disgust',   # 5
+    'Fear'       # 6
+]
+
+# Paper reported benchmark from README.md
+README_BENCHMARK = {
+    'DFEW01': {'UAR': 61.56, 'WAR': 76.16},
+    'DFEW02': {'UAR': 59.93, 'WAR': 73.99},
+    'DFEW03': {'UAR': 61.33, 'WAR': 76.41},
+    'DFEW04': {'UAR': 62.75, 'WAR': 76.31},
+    'DFEW05': {'UAR': 63.51, 'WAR': 77.27},
+    'DFEW_AVG': {'UAR': 61.82, 'WAR': 76.03}
+}
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Evaluate S2D on DFEW dataset")
+    parser.add_argument(
+        '--checkpoint',
+        type=str,
+        default='saved/model/finetuning/dfew/affectnet7/ckpts/Pretrain-AffectNet-7.pth/split01_eval_lr_1e-5_epoch_100_Augment_size224_sr1#tag#affectnet_pretrain/checkpoint-best.pth',
+        help='Path to model checkpoint (.pth)'
+    )
+    parser.add_argument('--split', type=int, default=1, choices=[1, 2, 3, 4, 5], help='DFEW split number (1-5)')
+    parser.add_argument('--data_path', type=str, default='data/DFEW/video_clips', help='Path to video clips directory')
+    parser.add_argument('--train_label_path', type=str, default='', help='Path to train csv (needed by dataset builder)')
+    parser.add_argument('--test_label_path', type=str, default='', help='Path to test csv')
+    parser.add_argument('--output_dir', type=str, default='', help='Directory to save evaluation results')
+    
+    # Model parameters
+    parser.add_argument('--model', default='s2d_base_patch16_224', type=str)
+    parser.add_argument('--nb_classes', default=7, type=int)
+    parser.add_argument('--input_size', default=224, type=int)
+    parser.add_argument('--short_side_size', default=224, type=int)
+    parser.add_argument('--num_frames', default=16, type=int)
+    parser.add_argument('--sampling_rate', default=1, type=int)
+    parser.add_argument('--scale_factor', default=0.25, type=float)
+    parser.add_argument('--dropout_ratio', default=0.5, type=float)
+    parser.add_argument('--backbone', default='MobileFaceNet', type=str)
+    parser.add_argument('--finetune', default='', type=str)
+    parser.add_argument('--num_segments', default=1, type=int)
+    
+    # Evaluation mode
+    parser.add_argument(
+        '--mode',
+        type=str,
+        default='test',
+        choices=['test', 'fast'],
+        help="'test': official multi-crop/multi-segment benchmark (2 segments x 2 crops); 'fast': single-crop 1-clip validation"
+    )
+    parser.add_argument('--test_num_segment', default=2, type=int, help='Number of temporal segments for test mode')
+    parser.add_argument('--test_num_crop', default=2, type=int, help='Number of spatial crops for test mode')
+    parser.add_argument('--batch_size', default=2, type=int, help='Inference batch size (2 is safe for 6GB VRAM)')
+    parser.add_argument('--num_workers', default=4, type=int)
+    parser.add_argument('--device', default='cuda', type=str)
+    parser.add_argument('--data_set', default='DFEW', type=str)
+    parser.add_argument('--pin_mem', action='store_true', default=True)
+    parser.add_argument('--save_feature', action='store_true', default=False)
+    
+    return parser.parse_args()
+
+
+def load_model(args, device):
+    print("=" * 70)
+    print(f"Loading S2D Model: {args.model}")
+    print(f"Landmark Backbone: {args.backbone}")
+    print("=" * 70)
+
+    model = create_model(
+        args.model,
+        pretrained=False,
+        num_classes=args.nb_classes,
+        adapter_scale=args.scale_factor,
+        head_dropout_ratio=args.dropout_ratio,
+        num_frames=args.num_frames * args.num_segments,
+        in_chans_l=128 if not args.backbone.startswith('MobileNet') else 96
+    )
+
+    model2 = Landmark(args.backbone)
+
+    # Load weights
+    if not os.path.exists(args.checkpoint):
+        # Fallback to checkpoint.pth if checkpoint-best.pth not found
+        fallback = os.path.join(os.path.dirname(args.checkpoint), 'checkpoint.pth')
+        if os.path.exists(fallback):
+            print(f"Warning: {args.checkpoint} not found. Falling back to {fallback}")
+            args.checkpoint = fallback
+        else:
+            raise FileNotFoundError(f"Checkpoint not found at: {args.checkpoint}")
+
+    print(f"Loading checkpoint: {args.checkpoint}")
+    checkpoint = torch.load(args.checkpoint, map_location='cpu')
+    model_state = checkpoint['model'] if 'model' in checkpoint else checkpoint
+    model.load_state_dict(model_state, strict=True)
+    
+    epoch_info = checkpoint.get('epoch', 'Unknown')
+    print(f"Checkpoint loaded successfully! (Trained up to epoch: {epoch_info})")
+
+    model.to(device)
+    model2.to(device)
+    model.eval()
+    model2.eval()
+
+    return model, model2, epoch_info
+
+
+@torch.no_grad()
+def evaluate_fast(data_loader, model, model2, device):
+    """Fast single-view evaluation (1 clip per video, center cropped)."""
+    print("\nRunning Fast Single-View Evaluation...")
+    all_preds = []
+    all_labels = []
+    all_ids = []
+
+    start_time = time.time()
+    total_batches = len(data_loader)
+
+    for i, batch in enumerate(data_loader):
+        videos = batch[0].to(device, non_blocking=True)
+        targets = batch[1].to(device, non_blocking=True)
+        
+        with torch.cuda.amp.autocast():
+            landmarks = model2(videos)
+            outputs, _ = model(videos, landmarks)
+            
+        preds = torch.argmax(outputs, dim=1).cpu().numpy()
+        labels = targets.cpu().numpy()
+
+        all_preds.extend(preds)
+        all_labels.extend(labels)
+
+        if (i + 1) % 50 == 0 or (i + 1) == total_batches:
+            elapsed = time.time() - start_time
+            print(f"Batch [{i+1}/{total_batches}] | Elapsed: {elapsed:.1f}s")
+
+    pred_dict = {
+        'id': list(range(len(all_preds))),
+        'pred': all_preds,
+        'label': all_labels
+    }
+    return pred_dict
+
+
+def evaluate_official_test(args, dataset_test, model, model2, device):
+    """Official multi-view evaluation (multi-segment + multi-crop) as in paper."""
+    print(f"\nRunning Official Benchmark Evaluation (segments={args.test_num_segment}, crops={args.test_num_crop})...")
+    
+    sampler_test = SequentialSampler(dataset_test)
+    data_loader_test = DataLoader(
+        dataset_test,
+        sampler=sampler_test,
+        batch_size=args.batch_size,
+        num_workers=args.num_workers,
+        pin_memory=args.pin_mem,
+        drop_last=False
+    )
+
+    preds_file = os.path.join(args.output_dir, '0.txt')
+    final_test(data_loader_test, model, model2, device, preds_file, save_feature=args.save_feature)
+    
+    # Merge multi-crop & multi-segment predictions per video
+    top1, top5, pred_dict = merge(args.output_dir, num_tasks=1, args=args)
+    return pred_dict, top1, top5
+
+
+def print_and_save_report(pred_dict, epoch_info, args):
+    preds = np.array(pred_dict['pred'])
+    labels = np.array(pred_dict['label'])
+    total_samples = len(preds)
+
+    # 1. Confusion Matrix
+    conf_mat = confusion_matrix(y_true=labels, y_pred=preds, labels=list(range(args.nb_classes)))
+    
+    # 2. Per-class Accuracy
+    per_class_total = conf_mat.sum(axis=1)
+    per_class_correct = conf_mat.diagonal()
+    per_class_acc = np.divide(
+        per_class_correct, 
+        per_class_total, 
+        out=np.zeros_like(per_class_correct, dtype=float), 
+        where=per_class_total != 0
+    )
+
+    # 3. Overall Metrics
+    war = (conf_mat.trace() / conf_mat.sum()) * 100.0   # Weighted Average Recall (Overall Acc)
+    uar = np.mean(per_class_acc) * 100.0                 # Unweighted Average Recall (Balanced Acc)
+    weighted_f1 = f1_score(y_true=labels, y_pred=preds, average='weighted')
+    macro_f1 = f1_score(y_true=labels, y_pred=preds, average='macro')
+    micro_f1 = f1_score(y_true=labels, y_pred=preds, average='micro')
+
+    # Benchmark comparison from README
+    split_key = f'DFEW0{args.split}'
+    bench = README_BENCHMARK.get(split_key, {'UAR': 61.56, 'WAR': 76.16})
+    diff_war = war - bench['WAR']
+    diff_uar = uar - bench['UAR']
+
+    # Build Report
+    lines = []
+    lines.append("=" * 80)
+    lines.append(f"                 S2D EVALUATION REPORT — DFEW SPLIT {args.split}")
+    lines.append("=" * 80)
+    lines.append(f"Checkpoint Path    : {args.checkpoint}")
+    lines.append(f"Trained Epoch      : {epoch_info} (Remaining: {100 - (int(epoch_info) + 1 if str(epoch_info).isdigit() else 0)} epochs)")
+    lines.append(f"Evaluation Mode    : {'Official Benchmark (Multi-View)' if args.mode == 'test' else 'Fast (Single-View)'}")
+    lines.append(f"Total Test Videos  : {total_samples}")
+    lines.append("-" * 80)
+    lines.append("                   COMPARISON WITH PAPER BENCHMARK (README.md)")
+    lines.append("-" * 80)
+    lines.append(f"{'Metric':<25} | {'Current Model':<16} | {'Paper Target':<16} | {'Gap / Progress':<15}")
+    lines.append("-" * 80)
+    lines.append(f"{'WAR (Weighted Avg Recall)':<25} | {war:>14.2f}% | {bench['WAR']:>14.2f}% | {diff_war:>+13.2f}%")
+    lines.append(f"{'UAR (Unweighted Avg Recall)':<25} | {uar:>14.2f}% | {bench['UAR']:>14.2f}% | {diff_uar:>+13.2f}%")
+    lines.append(f"{'Macro F1 Score':<25} | {macro_f1:>15.4f} | {'--':>15} | {'--':>14}")
+    lines.append(f"{'Weighted F1 Score':<25} | {weighted_f1:>15.4f} | {'--':>15} | {'--':>14}")
+    lines.append("-" * 80)
+    lines.append("                   PER-CLASS EXPRESSION ACCURACY")
+    lines.append("-" * 80)
+    lines.append(f"{'Class ID':<8} | {'Emotion':<12} | {'Correct':<9} | {'Total':<9} | {'Accuracy':<12}")
+    lines.append("-" * 80)
+    for idx, name in enumerate(DFEW_CLASSES):
+        corr = int(per_class_correct[idx])
+        tot = int(per_class_total[idx])
+        acc = per_class_acc[idx] * 100.0
+        lines.append(f"{idx:<8} | {name:<12} | {corr:<9} | {tot:<9} | {acc:>10.2f}%")
+    lines.append("-" * 80)
+    lines.append("                   CONFUSION MATRIX (Row: True, Col: Pred)")
+    lines.append("-" * 80)
+    
+    header_emotions = " ".join([f"{name[:4]:>6}" for name in DFEW_CLASSES])
+    lines.append(f"{'':<12} {header_emotions}")
+    for idx, row in enumerate(conf_mat):
+        row_str = " ".join([f"{val:>6d}" for val in row])
+        lines.append(f"{DFEW_CLASSES[idx]:<12} {row_str}")
+    lines.append("=" * 80)
+
+    report_text = "\n".join(lines)
+    print("\n" + report_text + "\n")
+
+    # Save outputs
+    report_file = os.path.join(args.output_dir, 'evaluation_summary.txt')
+    with open(report_file, 'w', encoding='utf-8') as f:
+        f.write(report_text)
+    print(f"Saved evaluation report to: {report_file}")
+
+    pred_csv_file = os.path.join(args.output_dir, 'predictions.csv')
+    df = pd.DataFrame(pred_dict)
+    if 'pred' in df.columns:
+        df['pred_emotion'] = df['pred'].apply(lambda x: DFEW_CLASSES[x] if 0 <= x < 7 else 'Unknown')
+    if 'label' in df.columns:
+        df['label_emotion'] = df['label'].apply(lambda x: DFEW_CLASSES[x] if 0 <= x < 7 else 'Unknown')
+    df.to_csv(pred_csv_file, index=False)
+    print(f"Saved detailed predictions to: {pred_csv_file}")
+
+
+def main():
+    args = parse_args()
+    
+    # Auto-resolve paths if not provided
+    if not args.train_label_path:
+        args.train_label_path = f"data/DFEW/EmoLabel_DataSplit/train(single-labeled)/train_set_{args.split}.csv"
+    if not args.test_label_path:
+        args.test_label_path = f"data/DFEW/EmoLabel_DataSplit/test(single-labeled)/test_set_{args.split}.csv"
+    if not args.output_dir:
+        args.output_dir = os.path.dirname(args.checkpoint)
+
+    os.makedirs(args.output_dir, exist_ok=True)
+    device = torch.device(args.device if torch.cuda.is_available() else 'cpu')
+
+    # Load model and weights
+    model, model2, epoch_info = load_model(args, device)
+
+    # Build dataset
+    print(f"\nBuilding DFEW Dataset (Split {args.split})...")
+    if args.mode == 'fast':
+        # Fast mode: validation loader (single center crop)
+        dataset_val, _ = build_dataset(is_train=False, test_mode=False, args=args)
+        data_loader = DataLoader(
+            dataset_val,
+            sampler=SequentialSampler(dataset_val),
+            batch_size=args.batch_size,
+            num_workers=args.num_workers,
+            pin_memory=args.pin_mem,
+            drop_last=False
+        )
+        pred_dict = evaluate_fast(data_loader, model, model2, device)
+    else:
+        # Benchmark mode: test loader (multi-segment, multi-crop)
+        dataset_test, _ = build_dataset(is_train=False, test_mode=True, args=args)
+        pred_dict, top1, top5 = evaluate_official_test(args, dataset_test, model, model2, device)
+
+    # Print and save formatted evaluation metrics
+    print_and_save_report(pred_dict, epoch_info, args)
+
+
+if __name__ == '__main__':
+    main()
+
+
+------------------------------------------
+FILE: scripts/check_dfew.py
+------------------------------------------
+# usage: python scripts/check_dfew.py <clips_dir>
+import os, sys, glob
+import pandas as pd
+from PIL import Image
+
+root = sys.argv[1]
+print('clips dir :', root, '->', os.path.realpath(root))
+missing, empty, nframes = [], [], []
+for kind, sub in [('train', 'train(single-labeled)/train_set_%d.csv'), ('test', 'test(single-labeled)/test_set_%d.csv')]:
+    for k in range(1, 6):
+        csv = os.path.join('data/DFEW/EmoLabel_DataSplit', sub % k)
+        df = pd.read_csv(csv, dtype={0: str})
+        for vid in df.iloc[:, 0]:
+            frames = glob.glob(os.path.join(root, vid, '*.jpg'))
+            if not os.path.isdir(os.path.join(root, vid)):
+                missing.append(vid)
+            elif not frames:
+                empty.append(vid)
+            else:
+                nframes.append(len(frames))
+        print('%-5s split %d: %d videos listed' % (kind, k, len(df)))
+missing, empty = sorted(set(missing)), sorted(set(empty))
+print('missing folders:', len(missing), missing[:10])
+print('folders without .jpg:', len(empty), empty[:10])
+if nframes:
+    print('frames per video: min %d, max %d' % (min(nframes), max(nframes)))
+    first = sorted(glob.glob(os.path.join(root, '00001', '*.jpg')) or glob.glob(os.path.join(root, '*', '*.jpg')))[0]
+    print('sample frame:', first, Image.open(first).size)
+print('RESULT:', 'OK' if not missing and not empty else 'PROBLEM')
+
+
+------------------------------------------
+FILE: scripts/eval_dfew.sh
+------------------------------------------
+#!/usr/bin/env bash
+# usage: bash scripts/eval_dfew.sh [split] [test|fast]
+set -eo pipefail
+cd "$(dirname "$0")/.."
+source venv/bin/activate
+
+SPLIT=${1:-1}
+MODE=${2:-test}
+DATA_PATH="data/DFEW/Clip/clip_224x224"
+DIR="$(ls -d ./saved/model/finetuning/dfew/affectnet7/ckpts/Pretrain-AffectNet-7.pth/split0${SPLIT}_*)"
+CKPT="${DIR}/checkpoint-best.pth"
+
+echo "===== $(date) | eval split ${SPLIT} (${MODE}) | ${CKPT} =====" | tee -a "${DIR}/eval.out"
+CUDA_VISIBLE_DEVICES=0 python -u evaluate.py \
+    --checkpoint "${CKPT}" \
+    --split "${SPLIT}" \
+    --mode "${MODE}" \
+    --data_path "${DATA_PATH}" \
+    --batch_size 2 \
+    --test_num_segment 2 \
+    --test_num_crop 2 \
+    --num_workers 4 \
+    --device cuda \
+    2>&1 | tee -a "${DIR}/eval.out"
+
+
+------------------------------------------
+FILE: scripts/progress.py
+------------------------------------------
+# usage: python scripts/progress.py [split]   (default split 1)
+import os, sys, json, glob
+split = sys.argv[1] if len(sys.argv) > 1 else '1'
+dirs = glob.glob('saved/model/finetuning/dfew/affectnet7/ckpts/Pretrain-AffectNet-7.pth/split0%s_*' % split)
+if not dirs:
+    sys.exit('no output folder for split %s yet' % split)
+log = os.path.join(dirs[0], 'log.txt')
+print(dirs[0])
+if not os.path.exists(log):
+    sys.exit('log.txt not written yet (first epoch still running) - watch nohup.out instead')
+print('%5s %10s %8s %8s %8s %8s' % ('epoch', 'train_loss', 'val_acc', 'WAR%', 'UAR%', 'val_loss'))
+best = None
+for line in open(log, encoding='utf-8'):
+    try:
+        s = json.loads(line)
+    except ValueError:
+        if line.startswith('Final'):
+            print(line.rstrip())
+        continue
+    if isinstance(s, dict) and 'epoch' in s:
+        print('%5d %10.4f %8.2f %8.2f %8.2f %8.4f' % (s['epoch'], s['train_loss'], s.get('val_acc1', 0),
+              s.get('val_war', 0) * 100, s.get('val_uar', 0) * 100, s.get('val_loss', 0)))
+        if 'val_acc1' in s and (best is None or s['val_acc1'] > best[1]):
+            best = (s['epoch'], s['val_acc1'])
+if best:
+    print('best val_acc so far: %.2f%% at epoch %d' % (best[1], best[0]))
+
+
+------------------------------------------
+FILE: scripts/summary.py
+------------------------------------------
+# usage: python scripts/summary.py   -> one table of all DFEW splits vs README (w/o oversampling)
+import os, re, json, glob
+B = 'saved/model/finetuning/dfew/affectnet7/ckpts/Pretrain-AffectNet-7.pth'
+PAPER = {1: (61.56, 76.16), 2: (59.93, 73.99), 3: (61.33, 76.41), 4: (62.75, 76.31), 5: (63.51, 77.27)}
+print('%-6s %-9s %-11s | %-15s | %-15s | %-15s | %-13s' % ('split', 'epochs', 'best val', 'test LAST', 'test BEST', 'evaluate.py', 'paper'))
+print('%-6s %-9s %-11s | %-15s | %-15s | %-15s | %-13s' % ('', 'done/100', 'acc@ep', 'UAR / WAR', 'UAR / WAR', 'UAR / WAR', 'UAR / WAR'))
+print('-' * 100)
+for s in range(1, 6):
+    d = glob.glob('%s/split0%d_*' % (B, s))
+    if not d:
+        continue
+    d = d[0]
+    epochs, best, finals, ev = 0, None, [], None
+    log = os.path.join(d, 'log.txt')
+    if os.path.exists(log):
+        for line in open(log, encoding='utf-8'):
+            m = re.match(r'Final UAR: ([\d.]+)%, Final WAR: ([\d.]+)%', line)
+            if m:
+                finals.append((float(m.group(1)), float(m.group(2))))
+                continue
+            try:
+                st = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(st, dict) and 'epoch' in st:
+                epochs = st['epoch'] + 1
+                if 'val_acc1' in st and (best is None or st['val_acc1'] > best[0]):
+                    best = (st['val_acc1'], st['epoch'])
+    summ = os.path.join(d, 'evaluation_summary.txt')
+    if os.path.exists(summ):
+        txt = open(summ, encoding='utf-8').read()
+        w = re.search(r'WAR \(Weighted Avg Recall\)\s*\|\s*([\d.]+)%', txt)
+        u = re.search(r'UAR \(Unweighted Avg Recall\)\s*\|\s*([\d.]+)%', txt)
+        if w and u:
+            ev = (float(u.group(1)), float(w.group(1)))
+    f = lambda x: '%5.2f / %5.2f' % x if x else '      -      '
+    print('%-6s %-9s %-11s | %-15s | %-15s | %-15s | %-13s' % (
+        s, '%d%s' % (epochs, ' DONE' if os.path.exists(os.path.join(d, 'DONE')) else ''),
+        '%.2f@%d' % best if best else '-', f(finals[0] if finals else None),
+        f(finals[1] if len(finals) > 1 else None), f(ev), f(PAPER[s])))
+print('-' * 100)
+print('paper DFEW average (w/o oversampling): UAR 61.82 / WAR 76.03')
+print('test LAST/BEST = official test (2 segments x 2 crops) run automatically at the end of a finished split')
+print('evaluate.py    = scripts/eval_dfew.sh on checkpoint-best.pth (works for unfinished splits too)')
+
+
