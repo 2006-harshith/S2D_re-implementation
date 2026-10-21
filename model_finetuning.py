@@ -1,3 +1,4 @@
+from mamba import BiMambaBlock
 import logging
 import math
 
@@ -230,6 +231,104 @@ class Prompt_block(nn.Module):
         return x0, x2
 
 
+
+class TMAdapter_Mamba(nn.Module):
+    """
+    Temporal Mamba Adapter (replacing TMA in final layer).
+    Models temporal dependencies across frames (T=16) using Bidirectional Mamba.
+    """
+    def __init__(self, D_features, num_frames=16, ratio=0.25):
+        super().__init__()
+        self.num_frames = num_frames
+        D_adapter = max(16, int(D_features * ratio))
+
+        self.norm_in = nn.LayerNorm(D_features)
+        self.down_proj = nn.Linear(D_features, D_adapter)
+        self.mamba = BiMambaBlock(d_model=D_adapter, d_state=16, expand=1)
+        self.up_proj = nn.Linear(D_adapter, D_features)
+
+        self.norm = nn.LayerNorm(D_features)
+        self.S_Adapter = Adapter(
+            D_features, mlp_ratio=ratio, skip_connect=False, attention=False
+        )
+
+        nn.init.constant_(self.up_proj.weight, 0)
+        if self.up_proj.bias is not None:
+            nn.init.constant_(self.up_proj.bias, 0)
+
+    def forward(self, x):
+        bt, n, d = x.shape
+        xt = rearrange(x, '(b t) n d -> (b n) t d', t=self.num_frames)
+        h = self.down_proj(self.norm_in(xt))
+        h = self.mamba(h)
+        xt = xt + self.up_proj(h)
+
+        x = rearrange(xt, '(b n) t d -> (b t) n d', n=n)
+        x = self.S_Adapter(self.norm(x))
+        return x
+
+
+class MCP_Mamba(nn.Module):
+    """
+    Motion Cue Prompter using Spatial Mamba (replacing MCP in final layer).
+    Models spatial landmark-expression interaction across all 196 patches.
+    """
+    def __init__(self, inplanes=768, hide_channel=8, smooth=True, ratio=0.25):
+        super().__init__()
+        D_prompt = max(16, int(inplanes * ratio))
+
+        self.norm0 = nn.LayerNorm(inplanes)
+        self.norm1 = nn.LayerNorm(inplanes)
+        self.down_x0 = nn.Linear(inplanes, D_prompt)
+        self.down_x1 = nn.Linear(inplanes, D_prompt)
+
+        self.spatial_mamba = BiMambaBlock(d_model=D_prompt, d_state=16, expand=1)
+        self.up_proj = nn.Linear(D_prompt, inplanes)
+
+        nn.init.constant_(self.up_proj.weight, 0)
+        if self.up_proj.bias is not None:
+            nn.init.constant_(self.up_proj.bias, 0)
+
+    def forward(self, x0, x1):
+        BT, D, H, W = x0.shape
+        tok0 = x0.flatten(2).transpose(1, 2)
+        tok1 = x1.flatten(2).transpose(1, 2)
+
+        h0 = self.down_x0(self.norm0(tok0))
+        h1 = self.down_x1(self.norm1(tok1))
+        h_fused = h0 + h1
+
+        h_out = self.spatial_mamba(h_fused)
+
+        out = self.up_proj(h_out)
+        out = out.transpose(1, 2).view(BT, D, H, W)
+        return out
+
+
+class Mamba_Prompt_block(nn.Module):
+    """
+    Drop-in replacement for Prompt_block in the final layer.
+    Replaces TMA with TMAdapter_Mamba and MCP with MCP_Mamba.
+    """
+    def __init__(self, inplanes=None, hide_channel=None, smooth=False, num_frames=1, ratio=0.25):
+        super().__init__()
+        self.num_frames = num_frames
+        self.TMA = TMAdapter_Mamba(inplanes, num_frames=num_frames, ratio=ratio)
+        self.MCP = MCP_Mamba(inplanes=inplanes, hide_channel=hide_channel, smooth=smooth, ratio=ratio)
+
+    def forward(self, x):
+        B, C, W, H = x.shape
+        half_C = int(C / 2)
+        x0 = x[:, :half_C, :, :].contiguous()
+        x1 = x[:, half_C:, :, :].contiguous()
+
+        x2 = x0.view(B, half_C, -1).transpose(1, 2).contiguous()
+        x2 = self.TMA(x2)
+
+        x0 = self.MCP(x0, x1)
+        return x0, x2
+
+
 class Prompt_PatchEmbed(nn.Module):
     """ 2D Image to Patch Embedding
     """
@@ -310,6 +409,7 @@ class VisionTransformer(nn.Module):
             norm_layer=None,
             act_layer=None,
             block_fn=Block,
+            use_mamba_final=False,
     ):
         """
         Args:
@@ -383,8 +483,12 @@ class VisionTransformer(nn.Module):
             prompt_blocks = []
             block_nums = depth if self.prompt_type == 'deep' else 1
             for i in range(block_nums):
-                prompt_blocks.append(Prompt_block(
-                    inplanes=embed_dim, hide_channel=hidden_dim, smooth=True, num_frames=num_frames, ratio=adapter_scale))
+                if use_mamba_final and (i == block_nums - 1):
+                    prompt_blocks.append(Mamba_Prompt_block(
+                        inplanes=embed_dim, hide_channel=hidden_dim, smooth=True, num_frames=num_frames, ratio=adapter_scale))
+                else:
+                    prompt_blocks.append(Prompt_block(
+                        inplanes=embed_dim, hide_channel=hidden_dim, smooth=True, num_frames=num_frames, ratio=adapter_scale))
             self.prompt_blocks = nn.Sequential(*prompt_blocks)
             prompt_norms = []
             for i in range(block_nums):
@@ -440,7 +544,7 @@ class VisionTransformer(nn.Module):
 
     @torch.jit.ignore
     def no_weight_decay(self):
-        return {'pos_embed', 'temporal_embedding', 'cls_token', 'dist_token'}
+        return {'pos_embed', 'temporal_embedding', 'cls_token', 'dist_token', 'A_log', 'D'}
 
     def reset_classifier(self, num_classes: int, global_pool=None):
         self.num_classes = num_classes
@@ -572,6 +676,16 @@ def s2d_base_patch16_224(pretrained=False, pretrained_cfg=None, **kwargs):
     """
     model_kwargs = dict(patch_size=16, embed_dim=768, depth=12, num_heads=12, mlp_ratio=4, qkv_bias=True,
                         norm_layer=partial(nn.LayerNorm, eps=1e-6), **kwargs)
+    model = _create_vision_transformer(pretrained=pretrained, **model_kwargs)
+    model.default_cfg = _cfg(mean=IMAGENET_DEFAULT_MEAN,
+                             std=IMAGENET_DEFAULT_STD)
+    return model
+
+
+@register_model
+def s2d_mamba_base_patch16_224(pretrained=False, pretrained_cfg=None, **kwargs):
+    model_kwargs = dict(patch_size=16, embed_dim=768, depth=12, num_heads=12, mlp_ratio=4, qkv_bias=True,
+                        norm_layer=partial(nn.LayerNorm, eps=1e-6), use_mamba_final=True, **kwargs)
     model = _create_vision_transformer(pretrained=pretrained, **model_kwargs)
     model.default_cfg = _cfg(mean=IMAGENET_DEFAULT_MEAN,
                              std=IMAGENET_DEFAULT_STD)

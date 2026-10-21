@@ -375,7 +375,7 @@ def main(local_rank, nprocs, args, ds_init):
     print(f'Modified {args.model} classifier: {model.get_classifier()}')
     ## freeze some parameters
     for name, param in model.named_parameters():
-        if 'temporal_embedding' not in name and 'temporal_attn' not in name and 'cls_token_t' not in name and 'ln_post' not in name and 'cls_head' not in name and 'Adapter' not in name and 'head' not in name and 'prompt' not in name:
+        if 'temporal_embedding' not in name and 'temporal_attn' not in name and 'cls_token_t' not in name and 'ln_post' not in name and 'cls_head' not in name and 'Adapter' not in name and 'head' not in name and 'prompt' not in name and 'mamba' not in name and 'Mamba' not in name:
             param.requires_grad = False
         if args.fix_lgp and 'prompt' in name and 'Adapter' not in name: 
             param.requires_grad = False
