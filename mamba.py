@@ -6,8 +6,9 @@ from einops import repeat
 
 class MambaBlock(nn.Module):
     """
-    Official Mamba (Selective State Space Model, S6) reference implementation.
-    Operates strictly in float32 for recurrence to ensure numerical stability during AMP.
+    Optimized Mamba (Selective State Space Model, S6) reference implementation.
+    Uses native tensor broadcasting instead of runtime string-parsed einsum for faster execution.
+    100% mathematically identical and weight-compatible with existing checkpoints.
     """
     def __init__(
         self,
@@ -29,7 +30,6 @@ class MambaBlock(nn.Module):
         self.d_inner = int(self.expand * self.d_model)
         self.dt_rank = math.ceil(self.d_model / 16) if dt_rank == "auto" else dt_rank
 
-        # Projects d_model -> 2 * d_inner (x and gate z)
         self.in_proj = nn.Linear(self.d_model, self.d_inner * 2, bias=bias)
 
         self.conv1d = nn.Conv1d(
@@ -59,7 +59,6 @@ class MambaBlock(nn.Module):
         with torch.no_grad():
             self.dt_proj.bias.copy_(inv_dt)
 
-        # S4D-real transition matrix
         A = repeat(
             torch.arange(1, self.d_state + 1, dtype=torch.float32),
             "n -> d n",
@@ -80,14 +79,12 @@ class MambaBlock(nn.Module):
         with torch.cuda.amp.autocast(enabled=False):
             u_f = u.float()
 
-            xz = self.in_proj(u_f)  # (B, L, 2 * d_inner)
+            xz = self.in_proj(u_f)
             x, z = xz.chunk(2, dim=-1)
 
-            # 1D Depthwise Conv
             x_conv = self.conv1d(x.transpose(1, 2).contiguous())[:, :, :L_dim]
             x = self.activation(x_conv.transpose(1, 2).contiguous())
 
-            # SSM parameter projection
             x_dbl = self.x_proj(x)
             dt, B_ssm, C_ssm = torch.split(
                 x_dbl, [self.dt_rank, self.d_state, self.d_state], dim=-1
@@ -96,19 +93,29 @@ class MambaBlock(nn.Module):
 
             A = -torch.exp(self.A_log.float())  # (d_inner, d_state)
 
-            # Discretize: deltaA and deltaB_u
-            # dt: (B, L, D), A: (D, N) -> deltaA: (B, D, L, N)
-            deltaA = torch.exp(torch.einsum("bld,dn->bdln", dt, A))
-            deltaB_u = torch.einsum("bld,bln,bld->bdln", dt, B_ssm, x)
+            # Vectorized broadcasting (b, d, l, n)
+            # dt: (B, L, D) -> (B, D, L, 1)
+            # A: (D, N) -> (1, D, 1, N)
+            dt_t = dt.transpose(1, 2).unsqueeze(-1)
+            A_b = A.unsqueeze(0).unsqueeze(2)
+            deltaA = torch.exp(dt_t * A_b)  # (B, D, L, N)
 
-            # Recurrent selective scan (official reference formulation)
+            # deltaB_u: dt * x is (B, L, D) -> (B, D, L, 1)
+            # B_ssm: (B, L, N) -> (B, 1, L, N)
+            dt_x_t = (dt * x).transpose(1, 2).unsqueeze(-1)
+            B_b = B_ssm.unsqueeze(1)
+            deltaB_u = dt_x_t * B_b  # (B, D, L, N)
+
+            # Fast recurrent scan with fused tensor reduction
             state = torch.zeros(
                 B_dim, self.d_inner, self.d_state, device=u.device, dtype=torch.float32
             )
             ys = []
+            C_unsq = C_ssm.unsqueeze(1)  # (B, 1, L, N)
             for i in range(L_dim):
                 state = deltaA[:, :, i] * state + deltaB_u[:, :, i]
-                y_i = torch.einsum("bdn,bn->bd", state, C_ssm[:, i])
+                # Direct multiply and sum along state dimension (no einsum string parsing)
+                y_i = (state * C_unsq[:, :, i]).sum(dim=-1)
                 ys.append(y_i)
             y = torch.stack(ys, dim=1)  # (B, L, d_inner)
 
@@ -131,7 +138,6 @@ class BiMambaBlock(nn.Module):
     def forward(self, x):
         x_norm = self.norm(x)
         out_fwd = self.fwd_mamba(x_norm)
-        # .contiguous() is critical here to avoid negative-stride cuDNN bugs
         x_rev = x_norm.flip(dims=[1]).contiguous()
         out_bwd = self.bwd_mamba(x_rev).flip(dims=[1]).contiguous()
         return x + 0.5 * (out_fwd + out_bwd)
