@@ -2,16 +2,20 @@
 # Usage: bash scripts/eval_dfew_mamba.sh [split] [test|fast]
 set -eo pipefail
 cd "$(dirname "$0")/.."
-source venv/bin/activate
+source venv/bin/activate 2>/dev/null || source .venv/bin/activate 2>/dev/null || true
 
 SPLIT=${1:-1}
 MODE=${2:-test}
-DATA_PATH="data/DFEW/Clip/clip_224x224"
+DATA_PATH="data/DFEW/video_clips"
 DIR="$(ls -d ./saved/model/finetuning/dfew/affectnet7_mamba/ckpts/Pretrain-AffectNet-7.pth/split0${SPLIT}_*)"
 CKPT="${DIR}/checkpoint-best.pth"
 
+if [ ! -f "$CKPT" ]; then
+    CKPT="${DIR}/checkpoint.pth"
+fi
+
 echo "=========================================================="
-echo " Evaluating S2D-Mamba on DFEW Split: ${SPLIT} (${MODE})"
+echo " Evaluating S2D-Mamba on DFEW Split: ${SPLIT} (Mode: ${MODE})"
 echo " Checkpoint: ${CKPT}"
 echo "=========================================================="
 

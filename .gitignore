@@ -4,3 +4,6 @@ saved/
 data/
 venv/
 ckpts/
+
+*.bak
+*.patch
