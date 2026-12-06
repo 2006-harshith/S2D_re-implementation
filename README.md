@@ -1,24 +1,39 @@
+This repository is an **modification** of the implementation of:
+
+> **From Static to Dynamic: Adapting Landmark-Aware Image Models for Facial Expression Recognition in Videos (S2D)**  
+> _Yin Chen, Jia Li, Shiguang Shan, Meng Wang, and Richang Hong_ (IEEE Trans. Affective Comput., 2025)  
+> Official Repository: [MSA-LMC/S2D](https://github.com/MSA-LMC/S2D)
+
+## My modifications and changes:
+
+Implemented **S2D-Mamba** to replace quadratic self-attention and local spatial fusion with selective State Space Models (SSMs) for Dynamic Facial Expression Recognition (DFER):
+
+- Implemented Mamba state-space modules (`mamba.py`) and integrated them into the S2D architecture (`model_finetuning.py`) and fine-tuning pipeline (`run_class_finetuning.py`, `scripts/ft_dfew_mamba.sh`).
+- Added `TMAdapter_Mamba` using a bidirectional 1D SSM at Layer 11 to capture temporal dynamics across sampled video frames with linear complexity.
+- Added `MCP_Mamba` using 2D spatial bidirectional Mamba at Layer 11 to fuse visual and MobileFaceNet landmark-aware tokens across spatial patches while retaining Layers 0–10 of the S2D backbone.
+- Evaluated S2D-Mamba vs. the S2D baseline on DFEW (Split 1) over 100 epochs with multi-view testing (71.08% WAR and 56.02% UAR vs. baseline 71.37% WAR and 56.42% UAR).
+- Added plotting and documentation utilities (`review3/plot_loss_curve.py`, `review3/plot_war_uar_curve.py`, `review3/readme_review3.md`) for training curves, per-class metrics, and reproducibility.
+
 # From Static to Dynamic: Adapting Landmark-Aware Image Models for Facial Expression Recognition in Videos
+
 🔥 **[TAFFC 2025 Best Paper Award]**
 
 🔥 **[Recognized as a Highly Cited Paper by Web of Science (Top 1%)]**
->[Link to IEEE Xplore](https://ieeexplore.ieee.org/document/10663980), [Link to Arxiv](https://arxiv.org/abs/2312.05447)<br>
->Yin Chen$^{†}$, Jia Li$^{†∗}$, Shiguang Shan, Meng Wang, and Richang Hong 
+
+> [Link to IEEE Xplore](https://ieeexplore.ieee.org/document/10663980), [Link to Arxiv](https://arxiv.org/abs/2312.05447)<br>
+> Yin Chen$^{†}$, Jia Li$^{†∗}$, Shiguang Shan, Meng Wang, and Richang Hong
 
  <img width="1024" alt="image" src="https://github.com/user-attachments/assets/c629e924-cec2-46c9-9e9a-369b4e6d0aef">
 
-
-
-
 ## 📰 News
+
 **[2026.08.12]** 🎉🎉Our new paper [SSM](https://github.com/MSA-LMC/SSM) has been accepted by **IEEE Transactions on Affective Computing**! A novel Structured Semantic Mapping framework for bidirectional learning between Facial Action Units and Facial Expressions under heterogeneous datasets.
 
 **[2026.08.09]** 🎉🎉Our new paper [CLAIP-Emo](https://github.com/MSA-LMC/CLAIP-Emo) has been accepted by **IEEE Signal Processing Letters**! A simple yet very powerful audiovisual emotion recognition framework utilizing CLIP and CLAP with lightweight fine-tuning.
 
-**[2026.7.18]** 🎉🎉🚀🚀Our work [S2D](https://github.com/MSA-LMC/S2D/tree/main) was selected as the **2025 Best Paper Award** (the only one!), for **IEEE Transactions on Affective Computing**  by the IEEE Computer Society Publications Board.
+**[2026.7.18]** 🎉🎉🚀🚀Our work [S2D](https://github.com/MSA-LMC/S2D/tree/main) was selected as the **2025 Best Paper Award** (the only one!), for **IEEE Transactions on Affective Computing** by the IEEE Computer Society Publications Board.
 
 <img width="598" height="222" alt="image" src="https://github.com/user-attachments/assets/35775926-b750-428d-a9bf-893e64779941" />
-
 
 **[2025.9.15]** Our new paper **(the next version of S2D) [S4D](https://github.com/MSA-LMC/S4D/tree/main) has been accepted by IEEE Transactions on Affective Computing**.
 
@@ -30,27 +45,30 @@
 
 **[2024.8.28]** The paper is accepted by IEEE Transactions on Affective Computing.
 
-**[2023.12.5]** ~~Code and pre-trained models will be released here~~. 
+**[2023.12.5]** ~~Code and pre-trained models will be released here~~.
 
 ## 🚀 Main Results
 
 ### Dynamic Facial Expression Recognition
+
 <img width="1024" alt="image" src="https://github.com/user-attachments/assets/2144837d-9fd5-4f88-8447-1f6049b38e9a">
 
 <img width="1024" alt="image" src="https://github.com/user-attachments/assets/4a80731e-666e-4cef-9f74-5f794eea7116">
 
-
 ### Static Facial Expression Recognition
+
 <img width="1024" alt="image" src="https://github.com/user-attachments/assets/89a47ea3-1036-4124-927c-563af8007d1f">
 
-### Visualization 
+### Visualization
+
 <img width="1024" alt="image" src="https://github.com/user-attachments/assets/aea1385d-0d1b-4f5e-8775-087a30363751">
 
-
 ## Fine-tune with pre-trained weights
+
 1、 Download the pre-trained weights from [baidu drive](https://pan.baidu.com/s/1J5eCnTn_Wpn0raZTIUCfgw?pwd=dji4) or [google drive](https://drive.google.com/file/d/1Y9zz8z_LwUi-tSFBAwDPZkVoyY6mhZlu/view?usp=drive_link) or [Huggingface](https://huggingface.co/cyinen/S2D/blob/main/pretrain-AffectNet-7.pth), and move it to the ckpts directory.
 
 2、 Run the following command to fine-tune the model on the target dataset.
+
 ```bash
 conda create -n s2d python=3.9
 conda activate s2d
@@ -59,7 +77,9 @@ bash run.sh
 ```
 
 ## 📋 Reported Results and Fine-tuned Weights
+
 The fine-tuned checkpoints can be downloaded from [Baidu Drive](https://pan.baidu.com/s/1Xz5j8QW32x7L0bnTEorUbA?pwd=5drk) or [Huggingface](https://huggingface.co/cyinen/S2D).
+
 <table border="1" cellspacing="0" cellpadding="5">
     <tr>
         <th rowspan="2">Datasets</th>
@@ -171,11 +191,12 @@ The fine-tuned checkpoints can be downloaded from [Baidu Drive](https://pan.baid
 ## ✏️ Citation
 
 If you find this work helpful, please consider citing:
+
 ```bibtex
 @ARTICLE{10663980,
   author={Chen, Yin and Li, Jia and Shan, Shiguang and Wang, Meng and Hong, Richang},
-  journal={IEEE Transactions on Affective Computing}, 
-  title={From Static to Dynamic: Adapting Landmark-Aware Image Models for Facial Expression Recognition in Videos}, 
+  journal={IEEE Transactions on Affective Computing},
+  title={From Static to Dynamic: Adapting Landmark-Aware Image Models for Facial Expression Recognition in Videos},
   year={2024},
   volume={},
   number={},
@@ -185,8 +206,8 @@ If you find this work helpful, please consider citing:
 
 @ARTICLE{11207542,
   author={Chen, Yin and Li, Jia and Zhang, Yu and Hu, Zhenzhen and Shan, Shiguang and Wang, Meng and Hong, Richang},
-  journal={IEEE Transactions on Affective Computing}, 
-  title={Static for Dynamic: Towards a Deeper Understanding of Dynamic Facial Expressions Using Static Expression Data}, 
+  journal={IEEE Transactions on Affective Computing},
+  title={Static for Dynamic: Towards a Deeper Understanding of Dynamic Facial Expressions Using Static Expression Data},
   year={2025},
   volume={},
   number={},

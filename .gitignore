@@ -5,5 +5,14 @@ data/
 venv/
 ckpts/
 
+contexts/
+review3/ppt_context.md
+From_Static_to_Dynamic_Adapting_Landmark-Aware_Image_Models_for_Facial_Expression_Recognition_in_Videos.pdf
+image.png
+PROJECT_HANDOFF.md
+s2d_hpc.bundle
+review_3_final.pdf
+paper_1_and_2.pdf
+
 *.bak
 *.patch
