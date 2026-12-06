@@ -8,11 +8,135 @@ This repository is an **modification** of the implementation of:
 
 Implemented **S2D-Mamba** to replace quadratic self-attention and local spatial fusion with selective State Space Models (SSMs) for Dynamic Facial Expression Recognition (DFER):
 
+<img src="review3/mamba_implementation_architecture.png" width="80%" alt="mamba_implementation_architecture.png" >
+
 - Implemented Mamba state-space modules (`mamba.py`) and integrated them into the S2D architecture (`model_finetuning.py`) and fine-tuning pipeline (`run_class_finetuning.py`, `scripts/ft_dfew_mamba.sh`).
 - Added `TMAdapter_Mamba` using a bidirectional 1D SSM at Layer 11 to capture temporal dynamics across sampled video frames with linear complexity.
 - Added `MCP_Mamba` using 2D spatial bidirectional Mamba at Layer 11 to fuse visual and MobileFaceNet landmark-aware tokens across spatial patches while retaining Layers 0–10 of the S2D backbone.
 - Evaluated S2D-Mamba vs. the S2D baseline on DFEW (Split 1) over 100 epochs with multi-view testing (71.08% WAR and 56.02% UAR vs. baseline 71.37% WAR and 56.42% UAR).
 - Added plotting and documentation utilities (`review3/plot_loss_curve.py`, `review3/plot_war_uar_curve.py`, `review3/readme_review3.md`) for training curves, per-class metrics, and reproducibility.
+
+## Experimental Results (DFEW Split 1, 100 Epochs)
+
+Evaluated on multi-view testing (2 temporal segments x 2 spatial crops, 9,364 test evaluations across 2,340 clips):
+
+<table>
+  <thead>
+    <tr>
+      <th>Metric</th>
+      <th>S2D-Mamba (Ours)</th>
+      <th>S2D Baseline</th>
+      <th>Delta</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Test WAR</td>
+      <td>71.08%</td>
+      <td>71.37%</td>
+      <td>-0.29%</td>
+    </tr>
+    <tr>
+      <td>Test UAR</td>
+      <td>56.02%</td>
+      <td>56.42%</td>
+      <td>-0.40%</td>
+    </tr>
+    <tr>
+      <td>Best Validation Accuracy</td>
+      <td>69.50% (ep 71)</td>
+      <td>70.44% (ep 83)</td>
+      <td>-0.94% (converged 12 ep earlier)</td>
+    </tr>
+    <tr>
+      <td>Minimum Validation Loss</td>
+      <td>0.9602 (ep 96)</td>
+      <td>—</td>
+      <td>—</td>
+    </tr>
+    <tr>
+      <td>Macro F1 Score</td>
+      <td>0.5588</td>
+      <td>0.5616</td>
+      <td>-0.0028</td>
+    </tr>
+    <tr>
+      <td>Weighted F1 Score</td>
+      <td>0.6933</td>
+      <td>0.6975</td>
+      <td>-0.0042</td>
+    </tr>
+  </tbody>
+</table>
+
+### Per-Class Accuracy (S2D-Mamba vs. Baseline)
+
+<table>
+  <thead>
+    <tr>
+      <th>Emotion Class</th>
+      <th>Test Samples</th>
+      <th>S2D-Mamba Acc (%)</th>
+      <th>Baseline Acc (%)</th>
+      <th>Delta</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Happy</td>
+      <td>489</td>
+      <td>91.62%</td>
+      <td>91.41%</td>
+      <td>+0.21%</td>
+    </tr>
+    <tr>
+      <td>Sad</td>
+      <td>379</td>
+      <td>76.25%</td>
+      <td>74.93%</td>
+      <td>+1.32%</td>
+    </tr>
+    <tr>
+      <td>Neutral</td>
+      <td>534</td>
+      <td>76.40%</td>
+      <td>74.16%</td>
+      <td>+2.24%</td>
+    </tr>
+    <tr>
+      <td>Angry</td>
+      <td>435</td>
+      <td>72.64%</td>
+      <td>76.96%</td>
+      <td>-4.32%</td>
+    </tr>
+    <tr>
+      <td>Surprise</td>
+      <td>294</td>
+      <td>59.18%</td>
+      <td>60.88%</td>
+      <td>-1.70%</td>
+    </tr>
+    <tr>
+      <td>Fear</td>
+      <td>181</td>
+      <td>16.02%</td>
+      <td>16.57%</td>
+      <td>-0.55%</td>
+    </tr>
+    <tr>
+      <td>Disgust</td>
+      <td>29</td>
+      <td>0.00%</td>
+      <td>0.00%</td>
+      <td>0.00%</td>
+    </tr>
+  </tbody>
+</table>
+---
+
+<br>
+<br>
 
 # From Static to Dynamic: Adapting Landmark-Aware Image Models for Facial Expression Recognition in Videos
 
